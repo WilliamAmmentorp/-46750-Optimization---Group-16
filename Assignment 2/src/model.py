@@ -25,6 +25,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Mapping
+import copy, pickle, time
 
 import gurobipy as gp
 import numpy as np
@@ -338,14 +339,50 @@ class MemberModel:
             raise RuntimeError(f"{self.data.consumer_id}: status {_status_name(self.m.Status)}")
         return self.extract()
 
+def expected_scenario(com):
+    """One scenario with theta = 1 for everybody (expected parameters)."""
+    from . import scenario_generation as sg          # local import: avoids any circular import
+    rules = sg.load_json("preference_uncertainty_params.json")
+    return sg.draw_preference_scenarios(com.raw["appliance_params"], com.raw["params"], rules, n=1, seed=0)
+
+# name -> (contract, switches). One place that defines every model of the assignment.
+VARIANTS = {
+    # Question 1
+    "R": ("R", {}), "I": ("I", {}), "C": ("C", {}),
+    # Question 2
+    "DP":       ("DP", {}),
+    "DP_dis":   ("DP", dict(price_per_member=True)),
+    "DP_bb":    ("DP", dict(bb="eq")),
+    "DP_disbb": ("DP", dict(price_per_member=True, bb="eq")),
+    # Question 3 (stochastic DP)
+    "SDP_D":      ("SDP", dict(deterministic=True)),                 # N=1, theta=1: must reproduce DP_bb
+    "SDP_RN":     ("SDP", {}),                                        # risk-neutral, E[budget] = 0
+    "SDP_CVaR":   ("SDP", dict(objective="cvar")),                    # uses lam, phi
+    "SDP_CC":     ("SDP", dict(cap_mode="chance")),                   # P(cap exceeded) <= eps
+    "SDP_CAPALL": ("SDP", dict(cap_mode="all")),                      # no exceedance in any scenario
+    "SDP_TAIL":   ("SDP", dict(budget_mode="tail")),                  # CVaR_phi_b of deficit <= gamma
+    "SDP_IR":     ("SDP", dict(ir_mode="expected")),                  # E[gain vs R] >= 0 per member
+    "SDP_IRall":  ("SDP", dict(ir_mode="all")),                       # IR in every scenario
+}
+
 class Model():
 
-    CONTRACTS = ("R", "I", "C", "DP")
+    CONTRACTS = ("R", "I", "C", "DP", "SDP")
+    RISK_MODES = ("expected", "cvar", "chance")
 
-    def __init__(self, com, contract="R", verbose=False, compl="bigM", price_bound=None, price_per_member=False, bb="none",
-                 run_name=None):
+    def __init__(self, com, contract="R", verbose=False, compl="bigM", price_bound=None, 
+                 price_per_member=False, bb="none",
+                 scenarios=None, deterministic=False, N=5, pool=1,
+                 objective="expected",      # 'expected' | 'cvar'
+                 cap_mode="penalty",        # 'penalty' | 'chance' | 'all'
+                 budget_mode="expected",    # 'expected' | 'tail'
+                 ir_mode="none",            # 'none' | 'expected' | 'all'
+                 lam=0.5, phi=0.8, eps=0.2, gamma=5.0, phi_b=0.8,
+                 time_limit=None, mip_gap=None, run_name=None):
+        
         if contract not in self.CONTRACTS:
             raise ValueError(f"contract must be one of {self.CONTRACTS}")
+
         self.com  = com
         self.contract = contract
         self.verbose = verbose
@@ -353,17 +390,31 @@ class Model():
         self.price_bound = price_bound
         self.run_name = run_name
         self.members: dict[str, MemberModel] = {}
-        self.m = None            # joint model (C only)
+        self.m = None            # joint model (C, DP, SDP)
         self.manager = None      # manager's costs at the connection point (C only)
         self.price_per_member = price_per_member
         self.bb = bb
+        # SDP attributes
+        self.scenarios, self.deterministic, self.N, self.pool = scenarios, deterministic, N, pool
+        self.objective, self.cap_mode, self.budget_mode, self.ir_mode = objective, cap_mode, budget_mode, ir_mode
+        self.lam, self.phi, self.eps, self.gamma, self.phi_b = lam, phi, eps, gamma, phi_b
+        self.time_limit, self.mip_gap = time_limit, mip_gap
 
+    @classmethod
+    def from_variant(cls, com, name, **opts):
+        """Model.from_variant(com, 'DP_bb') or ('SDP_CC', eps=0.1, N=10). The variant's own switches win over opts."""
+        contract, kw = VARIANTS[name]
+        m = cls(com, contract, **{**opts, **kw})
+        m.variant = name
+        return m
+    
     """Build the model according to the specified contract type (R, I, C)."""
     def build(self):
         {"R": self._build_R, 
          "I": self._build_I, 
          "C": self._build_C,
          "DP": self._build_DP,
+         "SDP": self._build_SDP,
          }[self.contract]()
 
         return self
@@ -610,9 +661,111 @@ class Model():
                 for t in hours:
                     variable_family[t].Start = centralized_member[variable_name][t]
 
+    def _build_SDP(self):
+        """
+        Model SDP (Stochastic Dual Pricing): stochastic pricing. ONE price vector x_t is posted before the scenario is known (first stage).
+        In every scenario s the members react to x with their own, scenario-specific LP (second stage, replaced by
+        KKT conditions exactly as in DP). Each scenario therefore has its own copy of all members, the meter
+        balance, the cap penalty and the budget.
+        """
+        t0 = time.time()
+        com, c = self.com, self.com.contract
+        d0, T = com.members[0], range(com.members[0].n_hours)
+        disc, cap = 1.0 - c.tariff_discount_ratio, np.asarray(c.capacity_limit_kW)
+        if self.scenarios is None:
+            self.scenarios = expected_scenario(com) if self.deterministic else load_scenarios("in", self.N, self.pool)
+        S = self.S = range(len(self.scenarios))
+        pi = np.array([sc["probability"] for sc in self.scenarios], float)
+        pi = self.pi = pi / pi.sum()
 
+        m = self.m = gp.Model("Q3_SDP")
+        m.Params.OutputFlag = 1 if self.verbose else 0
+        m.Params.TimeLimit = self.time_limit or 600
+        m.Params.MIPGap = self.mip_gap or 0.03
+        m.Params.IntFeasTol = 1e-9
+
+        X = self.price_bound or (c.penalty_DKK_per_kWh + d0.energy_price.max() + d0.import_tariff)
+        self.x = m.addVars(T, lb=-X, ub=X, name="x")                      # first stage: ONE price vector
+        P_imp, P_exp, P_exc = (m.addVars(S, T, lb=0, name=n) for n in ("P_imp", "P_exp", "P_exc"))
+        self.P = dict(imp=P_imp, exp=P_exp, exc=P_exc)
+        M_kkt = dict(dual=X + 5, primal=5.0)
+
+        self.members_scen, self.members_data = {}, {}
+        self.cost, self.budget_s, self.exc_s, self.delta = {}, {}, {}, {}
+        for s in S:
+            parts, ms_all = {}, {}
+            for member in com.members:
+                cid = member.consumer_id
+                ms = ms_all[cid] = scenario_member(member, self.scenarios[s])
+                mm = MemberModel(ms, model=m, grid=False).build()
+                parts[cid] = (mm, add_kkt(m, mm, self.x, f"{cid}_s{s}", self.compl, M_kkt))
+            self.members_scen[s] = {cid: mm for cid, (mm, _) in parts.items()}
+            self.members_data[s] = ms_all
+
+            m.addConstrs((gp.quicksum(mm.var["import"][t] - mm.var["export"][t] for mm, _ in parts.values())
+                          == P_imp[s, t] - P_exp[s, t] for t in T), name=f"meter_s{s}")
+            m.addConstrs((P_exc[s, t] >= P_imp[s, t] - cap[t] for t in T), name=f"exc_s{s}")
+            grid = gp.quicksum((d0.energy_price[t] + disc * d0.import_tariff) * P_imp[s, t]
+                               - (d0.energy_price[t] - disc * d0.export_tariff) * P_exp[s, t] for t in T)
+            exc = gp.quicksum(P_exc[s, t] for t in T)
+            pen = c.penalty_DKK_per_kWh * exc
+            pay = {cid: k["dual_cost"] - mm.pv_cost - mm.disutility for cid, (mm, k) in parts.items()}
+            self.cost[s] = gp.quicksum(mm.pv_cost + mm.disutility for mm, _ in parts.values()) + grid + pen
+            self.budget_s[s] = gp.quicksum(pay.values()) - (grid + pen)
+            self.exc_s[s] = exc
+            if self.ir_mode != "none":
+                b = reference_costs(ms_all)                                # cost of every member alone (model R)
+                self.delta[s] = {cid: b[cid] - k["dual_cost"] for cid, (_, k) in parts.items()}
+
+        # ---- objective
+        E = gp.quicksum(pi[s] * self.cost[s] for s in S)
+        if self.objective == "expected":
+            m.setObjective(E, GRB.MINIMIZE)
+        elif self.objective == "cvar":
+            eta = m.addVar(lb=-GRB.INFINITY, name="eta")
+            u = m.addVars(S, lb=0, name="u")
+            m.addConstrs((u[s] >= self.cost[s] - eta for s in S), name="cvar_u")
+            cvar = eta + gp.quicksum(pi[s] * u[s] for s in S) / (1 - self.phi)
+            m.setObjective((1 - self.lam) * E + self.lam * cvar, GRB.MINIMIZE)
+        else:
+            raise ValueError(self.objective)
+
+        # ---- budget
+        m.addConstr(gp.quicksum(pi[s] * self.budget_s[s] for s in S) == 0, name="budget_expected")
+        if self.budget_mode == "tail":
+            etaB = m.addVar(lb=-GRB.INFINITY, name="etaB")
+            w = m.addVars(S, lb=0, name="w")
+            m.addConstrs((w[s] >= -self.budget_s[s] - etaB for s in S), name="deficit_w")
+            m.addConstr(etaB + gp.quicksum(pi[s] * w[s] for s in S) / (1 - self.phi_b) <= self.gamma,
+                        name="deficit_cvar")
+
+        # ---- individual rationality against model R
+        if self.ir_mode == "expected":
+            for cid in com.member_ids:
+                m.addConstr(gp.quicksum(pi[s] * self.delta[s][cid] for s in S) >= 0, name=f"IR_exp_{cid}")
+        elif self.ir_mode == "all":
+            for s in S:
+                for cid in com.member_ids:
+                    m.addConstr(self.delta[s][cid] >= 0, name=f"IR_{cid}_s{s}")
+
+        # ---- cap
+        if self.cap_mode == "chance":
+            Mexc = 24.0 * sum(mb.max_import_capacity_kW for mb in com.members)
+            z = m.addVars(S, vtype=GRB.BINARY, name="z")
+            m.addConstrs((self.exc_s[s] <= Mexc * z[s] for s in S), name="cc_link")
+            m.addConstr(gp.quicksum(pi[s] * z[s] for s in S) <= self.eps + 1e-9, name="cc_prob")
+        elif self.cap_mode == "all":
+            m.addConstrs((P_exc[s, t] == 0 for s in S for t in T), name="cap_all")
+        self.build_time = time.time() - t0
 
     def solve(self) -> Results:
+        if self.contract == "SDP":
+            t0 = time.time()
+            self.m.optimize()
+            self.solve_time = time.time() - t0
+            if self.m.SolCount == 0:
+                raise RuntimeError(f"SDP: status {_status_name(self.m.Status)}, no solution")
+            return self._package_SDP()
         if self.contract in ("C", "DP"):
             self.m.optimize()
             if self.m.SolCount == 0:
@@ -703,9 +856,51 @@ class Model():
         return Results(question=question, status="OPTIMAL",
                        objective=metrics["total_cost_DKK"], hourly=hourly,
                        meta=dict(metrics=metrics, members=members, schedules=schedules, solutions=sol, prices=prices if self.contract == "DP" else None))
+    def _package_SDP(self) -> Results:
+        com, S, pi = self.com, self.S, self.pi
+        cap = np.array(com.contract.capacity_limit_kW)
+        T = range(len(cap))
+        first = com.members[0]
+        sol = {s: {cid: mm.extract(duals=False) for cid, mm in ms.items()} for s, ms in self.members_scen.items()}
 
+        self.x_val = np.array([self.x[t].X for t in T])                      # used by evaluate()
+        imp = np.array([[self.P["imp"][s, t].X for t in T] for s in S])
+        exp = np.array([[self.P["exp"][s, t].X for t in T] for s in S])
+        exc = np.maximum(imp - cap, 0.0)                                      # TRUE exceedance
+        exc_var = np.array([self.exc_s[s].getValue() for s in S])
+        if np.abs(exc.sum(axis=1) - exc_var).max() > 1e-3:
+            print("WARNING: P_exc is inflated in some scenario: the budget is being balanced with the penalty")
 
+        def agg(k):
+            return sum(pi[s] * sum(sol[s][cid].get(k, 0.0) for cid in com.member_ids) for s in S)
 
+        hourly = pd.DataFrame({"price": first.energy_price, "cap": cap, "posted_price": self.x_val,
+                               "import": pi @ imp, "export": pi @ exp, "excess": pi @ exc})
+        for k in ("load", "pv", "charge", "discharge"):
+            hourly[k] = agg(k)
+        hourly["pv_available"] = sum(d.pv_available for d in com.members)
+        hourly["reference_load"] = sum(d.reference_load for d in com.members)
+        hourly["shifted"] = sum(pi[s] * 0.5 * sum(np.abs(sol[s][cid]["load"] - self.members_data[s][cid].reference_load)
+                                                  for cid in com.member_ids) for s in S)
+
+        cost = np.array([self.cost[s].getValue() for s in S])
+        budget = np.array([self.budget_s[s].getValue() for s in S])
+        scen = pd.DataFrame(dict(probability=pi, cost=cost, budget=budget, exceed_kWh=exc.sum(axis=1),
+                                 exceed_var_kWh=exc_var, import_kWh=imp.sum(axis=1), peak_import_kW=imp.max(axis=1)))
+        metrics = dict(expected_cost_DKK=float(pi @ cost), expected_budget_DKK=float(pi @ budget),
+                       worst_cost_DKK=float(cost.max()), worst_budget_DKK=float(budget.min()),
+                       model_viol_freq=float(pi[exc.sum(axis=1) > 1e-4].sum()),
+                       expected_exceedance_kWh=float(pi @ exc.sum(axis=1)),
+                       target_objective=float(self.m.ObjVal), mip_gap=float(self.m.MIPGap),
+                       solve_s=float(self.solve_time), build_s=float(self.build_time),
+                       n_vars=float(self.m.NumVars), n_bin=float(self.m.NumBinVars), n_constr=float(self.m.NumConstrs))
+        return Results(question="Q3_SDP", status=_status_name(self.m.Status), objective=float(pi @ cost), hourly=hourly,
+                       meta=dict(metrics=metrics, scenarios=scen, prices=pd.DataFrame({"posted_price": self.x_val})))
+
+    def evaluate(self, scenarios, ref=None, tie="optimistic"):
+        """Realised outcome of the posted prices of this (solved) SDP model on other scenarios (LPs only)."""
+        return evaluate_prices(self.com, self.x_val, scenarios, ref, tie=tie)
+    
 _STATUS = {
     GRB.OPTIMAL: "OPTIMAL", GRB.INFEASIBLE: "INFEASIBLE", GRB.UNBOUNDED: "UNBOUNDED",
     GRB.INF_OR_UNBD: "INF_OR_UNBD", GRB.TIME_LIMIT: "TIME_LIMIT", GRB.SUBOPTIMAL: "SUBOPTIMAL",
@@ -715,3 +910,131 @@ _STATUS = {
 
 def _status_name(code: int) -> str:
     return _STATUS.get(code, f"STATUS_{code}")
+
+SCEN_FILE = Path(__file__).resolve().parents[1] / "data" / "q3_scenarios" / "scenarios.pkl"
+
+
+def load_scenarios(kind="in", N=None, pool=1):
+    """kind='in' -> first N scenarios of in-sample pool 1 or 2 (nested); kind='oos' -> the 100 out-of-sample ones.
+    Probabilities are reset to 1/len."""
+    with open(SCEN_FILE, "rb") as f:
+        d = pickle.load(f)
+    sc = d["oos"] if kind == "oos" else d[f"in{pool}"]
+    sc = sc[:N] if N else sc
+    return [dict(x, probability=1.0 / len(sc)) for x in sc]
+
+
+def scenario_member(member, scen):
+    """Copy of one member (InputData) with the scenario's profile, daily minimum, slope and RECOMPUTED hourly bounds."""
+    ms = copy.deepcopy(member)
+    for app in scen["members"][member.consumer_id].values():
+        if app.get("reference_load_capacity_factor") is not None:      # this appliance is the load
+            ms.reference_load = app["max_load_KWh_per_hour"] * np.asarray(app["reference_load_capacity_factor"], float)
+            ms.min_daily_energy_kWh = float(app["min_total_energy_per_day_kWh"])
+            if app.get("linear_disutility_DKK_per_kWh") is not None:
+                ms.linear_disutility = float(app["linear_disutility_DKK_per_kWh"])
+    D = ms.max_hourly_deviation_kWh
+    ms.load_upper_kWh = np.minimum(ms.load_max_kWh, ms.reference_load + D)
+    ms.load_lower_kWh = np.maximum(ms.load_min_kWh, ms.reference_load - D)
+    return ms
+
+
+def reference_costs(members_s):
+    """Cost of each member WITHOUT contract (model R, full tariffs): the benchmark b_i,s of individual rationality."""
+    out = {}
+    for cid, ms in members_s.items():
+        mm = MemberModel(ms).build()
+        out[cid] = mm.solve()["costs"]["total"]
+        mm.m.dispose()
+    return out
+
+
+def reference_costs_all(com, scenarios):
+    return [reference_costs({m.consumer_id: scenario_member(m, sc) for m in com.members}) for sc in scenarios]
+
+def _respond(com, ms_all, x, tie):
+    """Members' response to prices x. tie='plain': any optimal vertex of each member's LP.
+    tie='optimistic': among the optimal responses, the one best for the manager (what the bilevel model assumes)."""
+    T = range(24)
+    opt, sol = {}, {}
+    for cid, ms in ms_all.items():
+        mm = MemberModel(ms, grid=False).build()
+        mm.m.setObjective(mm.pv_cost + mm.disutility
+                          + gp.quicksum(x[t] * (mm.var["import"][t] - mm.var["export"][t]) for t in T), GRB.MINIMIZE)
+        mm.m.optimize()
+        if mm.m.Status != GRB.OPTIMAL:
+            raise RuntimeError(f"member {cid}: LP not optimal")
+        opt[cid] = mm.m.ObjVal
+        e = mm.extract(duals=False)
+        sol[cid] = dict(imp=e["import"], exp=e["export"], pv=e["costs"]["pv"], dis=e["costs"]["disutility"])
+        mm.m.dispose()
+    if tie == "plain":
+        return sol
+    c, d0 = com.contract, com.members[0]
+    disc, cap = 1.0 - c.tariff_discount_ratio, np.asarray(c.capacity_limit_kW)
+    m = gp.Model()
+    m.Params.OutputFlag = 0
+    mms = {cid: MemberModel(ms, model=m, grid=False).build() for cid, ms in ms_all.items()}
+    Pi, Pe, Pc = (m.addVars(T, lb=0) for _ in range(3))
+    for cid, mm in mms.items():
+        pay = gp.quicksum(x[t] * (mm.var["import"][t] - mm.var["export"][t]) for t in T)
+        m.addConstr(mm.pv_cost + mm.disutility + pay <= opt[cid] + 1e-6)
+    m.addConstrs((gp.quicksum(mm.var["import"][t] - mm.var["export"][t] for mm in mms.values()) == Pi[t] - Pe[t] for t in T))
+    m.addConstrs((Pc[t] >= Pi[t] - cap[t] for t in T))
+    grid = gp.quicksum((d0.energy_price[t] + disc * d0.import_tariff) * Pi[t]
+                       - (d0.energy_price[t] - disc * d0.export_tariff) * Pe[t] for t in T)
+    m.setObjective(gp.quicksum(mm.pv_cost + mm.disutility for mm in mms.values()) + grid
+                   + c.penalty_DKK_per_kWh * gp.quicksum(Pc[t] for t in T), GRB.MINIMIZE)
+    m.optimize()
+    if m.Status != GRB.OPTIMAL:
+        raise RuntimeError("optimistic tie-break LP not optimal")
+    for cid, mm in mms.items():
+        e = mm.extract(duals=False)
+        sol[cid] = dict(imp=e["import"], exp=e["export"], pv=e["costs"]["pv"], dis=e["costs"]["disutility"])
+    m.dispose()
+    return sol
+
+
+def evaluate_prices(com, x, scenarios, ref=None, tie="optimistic"):
+    """Realized cost, cap exceedance, manager's budget and members' gains (vs R) of prices x on each scenario.
+    Returns (per-scenario DataFrame, DataFrame of member gains Delta_i,s)."""
+    x = np.asarray(x, float)
+    c, d0 = com.contract, com.members[0]
+    disc, cap, alpha, p = 1.0 - c.tariff_discount_ratio, np.asarray(c.capacity_limit_kW), c.penalty_DKK_per_kWh, d0.energy_price
+    ref = ref if ref is not None else reference_costs_all(com, scenarios)
+    rows, deltas = [], []
+    for s, scen in enumerate(scenarios):
+        ms_all = {m.consumer_id: scenario_member(m, scen) for m in com.members}
+        sol = _respond(com, ms_all, x, tie)
+        net = sum(v["imp"] - v["exp"] for v in sol.values())
+        Pi_, Pe_ = np.maximum(net, 0), np.maximum(-net, 0)
+        exc = np.maximum(Pi_ - cap, 0)
+        grid = float(((p + disc * d0.import_tariff) * Pi_ - (p - disc * d0.export_tariff) * Pe_).sum())
+        pen = alpha * float(exc.sum())
+        pay = {cid: float((x * (v["imp"] - v["exp"])).sum()) for cid, v in sol.items()}
+        mcost = {cid: v["pv"] + v["dis"] + pay[cid] for cid, v in sol.items()}
+        delta = {cid: ref[s][cid] - mcost[cid] for cid in sol}
+        rows.append(dict(scenario=s, cost=sum(v["pv"] + v["dis"] for v in sol.values()) + grid + pen,
+                         grid=grid, penalty=pen, exceed_kWh=float(exc.sum()), exceed_hours=int((exc > 1e-6).sum()),
+                         max_exceed_kW=float(exc.max()), peak_import_kW=float(Pi_.max()),
+                         budget=sum(pay.values()) - grid - pen,
+                         IR_violations=sum(d < -1e-6 for d in delta.values()),
+                         IR_shortfall=-sum(min(d, 0) for d in delta.values())))
+        deltas.append(delta)
+    return pd.DataFrame(rows), pd.DataFrame(deltas)
+
+
+def _cvar(v, level=0.9):
+    v = np.sort(np.asarray(v, float))
+    k = max(1, int(np.ceil((1 - level) * len(v))))
+    return float(v[-k:].mean())
+
+
+def summarize(df, delta, tol=1e-4):
+    """Distribution metrics of one evaluation (costs in DKK)."""
+    c, b = df["cost"].to_numpy(), df["budget"].to_numpy()
+    return dict(cost_mean=c.mean(), cost_std=c.std(), cost_q05=np.quantile(c, .05), cost_q95=np.quantile(c, .95),
+                cost_cvar90=_cvar(c), viol_freq=float((df.exceed_kWh > tol).mean()),
+                exceed_mean_kWh=df.exceed_kWh.mean(), exceed_max_kWh=df.exceed_kWh.max(),
+                budget_mean=b.mean(), budget_deficit_cvar90=_cvar(-b), budget_deficit_freq=float((b < -1e-3).mean()),
+                IR_viol_freq=float((delta < -1e-6).to_numpy().mean()), IR_shortfall_mean=df.IR_shortfall.mean())

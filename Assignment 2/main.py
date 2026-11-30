@@ -14,14 +14,12 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 import matplotlib.pyplot as plt
+import pandas as pd
 
 from src.settlement import settle_Q1
 from src import plotting as plot
 
-from src.model import (
-    Results,
-    Model,
-)
+from src.model import Results, Model, VARIANTS, load_scenarios, reference_costs_all, summarize
 
 from src.data_loader import load_community, list_communities
 from src.sensitivity import sensitivity_rows_Q1, contract_experiments_Q1, sensitivity_rows_Q2, contract_experiments_Q2
@@ -56,6 +54,8 @@ def _plot_and_save_schedule(results, com, out: Path, model_type: str) -> None:
 
     plt.close("all")
 
+# QUESTION 1:
+
 def run_Q1_sensitivity(com, out: Path,) -> None:
     """Sweep discount and penalty; solve R once, I and C at every value."""
     experiments = contract_experiments_Q1(com)
@@ -76,6 +76,8 @@ def run_Q1_settlement(com, out: Path) -> None:
     print(members.round(2).to_string(), "\n"); print(by_type.round(2).to_string(index=False), "\n")
     print("\n".join(f"{k:<32}: {v}" for k, v in summary.items()))
 
+# QUESTION 2:
+
 def run_Q2_sensitivity(com, out: Path,) -> None:
     """Sweep different DP models; solve DP, DP_dis, DP_bb, and DP_disbb."""
     # Experiment: price_bound for Model. Penality for the new arrangement.
@@ -84,32 +86,56 @@ def run_Q2_sensitivity(com, out: Path,) -> None:
     table.to_csv(out / "Q2_sensitivity_results.csv", index=False)
     plot.plot_dp_sweep(table, experiments, out, "Q2_sensitivity")
     print(table.round(2).to_string(index=False))
+    
+# QUESTION 3:
 
-def _build_and_run_model(com, out: Path, model_type: str, run_name: str) -> Results:
-    if model_type == "DP_dis":
-        print("Running DP with price per member")
-        model = Model(com, "DP", price_per_member=True, run_name=run_name)
-    elif model_type == "DP_bb":
-        print("Running DP with budget balance")
-        model = Model(com, "DP", bb="eq", run_name=run_name)
-    elif model_type == "DP_disbb":
-        print("Running DP with price per member and budget balance")
-        model = Model(com, "DP", price_per_member=True, bb="eq", run_name=run_name)
-    else:
-        model = Model(com, model_type, run_name=run_name)
+def _evaluate_SDP(model, com, out: Path, tag: str, results: Results) -> None:
+    """Prices of a solved SDP model: in-sample and on the 100 unseen scenarios (two tie-break rules)."""
+    name = model.variant
+    row = dict(model=name, N=len(model.scenarios), **results.meta["metrics"])
+    di, ei = model.evaluate(model.scenarios)
+    row.update({f"is_{k}": v for k, v in summarize(di, ei).items()})
+    oos = load_scenarios("oos")
+    ref_oos = reference_costs_all(com, oos)
+    for tie in ("optimistic", "plain"):
+        do, eo = model.evaluate(oos, ref=ref_oos, tie=tie)
+        do.to_csv(out / f"{name}_{tag}_oos_{tie}.csv", index=False)
+        row.update({f"oos_{tie}_{k}": v for k, v in summarize(do, eo).items()})
+    row["optimism_gap"] = row["oos_optimistic_cost_mean"] - row["is_cost_mean"]
+    pd.DataFrame([row]).to_csv(out / f"{name}_{tag}_evaluation.csv", index=False)
+    print(pd.Series(row).to_string())
+
+
+# BUILDING MODEL
+
+def _build_and_run_model(com, out: Path, variant: str, args) -> Results:
+    model = Model.from_variant(com, variant, verbose=args.verbose, N=args.N, pool=args.pool,
+                               time_limit=args.tl, mip_gap=args.gap,
+                               lam=args.lam, phi=args.phi, eps=args.eps, gamma=args.gamma, phi_b=args.phi_b)
+    print(f"Running {variant}: contract={model.contract}")
+    
     model.build()
-    if model_type in ("DP_bb", "DP_disbb"):
+    if model.contract == "DP" and model.bb == "eq":
         print(model.m.getConstrByName("budget_balance"))
     try:
         results = model.solve()
     except NotImplementedError as e:
         print(f"[skipped] {e}")
         return None
-    # print(results, "\n")
-    results.save(out)
 
+    tag = f"N{len(model.scenarios)}" if model.contract == "SDP" else ""
+    results.save(out, tag=tag)
+    
     # Plot the results
-    _plot_and_save_schedule(results, com, out, model_type)
+    if model.contract in ("R", "I", "C"):
+        _plot_and_save_schedule(results, com, out, variant)
+    elif model.contract == "SDP":
+        plot.plot_import_vs_cap(results, out / f"aggregate_import_vs_cap_{tag}.png"); plt.close("all")
+        if not args.no_eval:
+            _evaluate_SDP(model, com, out, tag, results)
+        if variant == "SDP_D" and args.validate:      # N=1, theta=1 must reproduce DP with budget balance
+            q2 = Model(com, "DP", bb="eq").build().solve().objective
+            print(f"SDP_D: {results.objective:.4f} DKK | DP_bb: {q2:.4f} DKK | diff {abs(results.objective - q2):.4g}")
 
     return results
 
@@ -124,6 +150,8 @@ def main() -> None:
              "Q2_DP_bb": "DP_bb",
              "Q2_DP_disbb": "DP_disbb",
              "Q2_sens": run_Q2_sensitivity,
+             "Q3_D": "SDP_D", "Q3_RN": "SDP_RN", "Q3_CVaR": "SDP_CVaR", "Q3_CC": "SDP_CC",
+             "Q3_CAPALL": "SDP_CAPALL", "Q3_TAIL": "SDP_TAIL", "Q3_IR": "SDP_IR", "Q3_IRall": "SDP_IRall",
              }
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -132,14 +160,22 @@ def main() -> None:
     ap.add_argument("--members", action="store_true", help="print the Assignment 1 summary of every member")
     ap.add_argument("--demo", action="store_true", help="run the scenario-generation demonstration")
     ap.add_argument("--model", choices=MODEL, help="run a specific model from a specific question (R, I, C, DP, ...)")
+    # Q3
+    ap.add_argument("--N", type=int, default=5, help="Q3: number of in-sample scenarios")
+    ap.add_argument("--pool", type=int, default=1, choices=[1, 2], help="Q3: in-sample draw")
+    ap.add_argument("--tl", type=float, default=900, help="Q3: time limit per MIP [s]")
+    ap.add_argument("--gap", type=float, default=0.03, help="Q3: MIP gap")
+    ap.add_argument("--lam", type=float, default=0.5, help="Q3_CVaR: weight of CVaR")
+    ap.add_argument("--phi", type=float, default=0.8, help="Q3_CVaR: CVaR level")
+    ap.add_argument("--eps", type=float, default=0.2, help="Q3_CC: allowed probability of cap exceedance")
+    ap.add_argument("--gamma", type=float, default=5.0, help="Q3_TAIL: bound on CVaR of the budget deficit [DKK]")
+    ap.add_argument("--phi_b", type=float, default=0.8, help="Q3_TAIL: CVaR level of the deficit")
+    ap.add_argument("--no_eval", action="store_true", help="Q3: skip in-/out-of-sample evaluation")
+    ap.add_argument("--validate", action="store_true", help="Q3_D: also solve DP_bb and compare")
+    ap.add_argument("--verbose", action="store_true", help="show Gurobi log")
     args = ap.parse_args()
 
     com = load_community(args.community, day=args.day)
-
-    # Catch the case where the user specifies a model that is not in the MODEL dictionary
-    if args.model not in MODEL:
-        print(f"Available models: {MODEL}")
-        return
 
     # If a specific model is requested, run it and save results to the appropriate directory
     if args.model is not None:
@@ -152,7 +188,7 @@ def main() -> None:
         elif args.model == "Q2_sens":
             run_Q2_sensitivity(com, out)
         else:
-            _build_and_run_model(com, out, MODEL[args.model], args.model)
+            _build_and_run_model(com, out, MODEL[args.model], args)
         return
     
     print(com.summary(), "\n")
