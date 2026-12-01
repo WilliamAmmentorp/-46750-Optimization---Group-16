@@ -20,6 +20,7 @@ def _finish(fig: plt.Figure, save_to: Path | str | None) -> plt.Figure:
     if save_to is not None:
         Path(save_to).parent.mkdir(parents=True, exist_ok=True)
         fig.savefig(save_to, dpi=150)
+        plt.close(fig)
     return fig
 
 
@@ -92,6 +93,104 @@ def plot_schedule(results: Results, data: InputData, save_to: Path | str | None 
 #         ax.set_title(f"Posted price minus the community mean (largest spread {spread:.2f} DKK/kWh)")
 #     fig.colorbar(im, ax=ax, label="DKK/kWh")
 #     return _finish(fig, save_to)
+
+
+def plot_all_member_prices(
+    prices: pd.DataFrame,
+    save_to: Path | str | None = None
+) -> plt.Figure:
+    """Plot all sixteen member-specific hourly prices, grouped by C1--C4."""
+
+    fig, axes = plt.subplots(
+        2, 2, figsize=(13, 8),
+        sharex=True, sharey=True
+    )
+
+    for group_number, ax in enumerate(axes.flat, start=1):
+        prefix = f"C{group_number}"
+
+        member_ids = [
+            cid for cid in prices.columns
+            if cid == prefix or cid.startswith(prefix + "_")
+        ]
+
+        for cid in member_ids:
+            ax.step(
+                prices.index,
+                prices[cid],
+                where="mid",
+                label=cid,
+                linewidth=1.5
+            )
+
+        ax.set(
+            title=f"C{group_number} members",
+            xlabel="Hour",
+            ylabel="DKK/kWh"
+        )
+
+        ax.set_xticks(range(0, 24, 3))
+        ax.grid(alpha=0.2)
+        ax.legend(fontsize=8)
+
+    fig.suptitle(
+        "Posted electricity price for every member",
+        fontsize=13
+    )
+
+    return _finish(fig, save_to)
+
+def plot_price_discrimination(
+    prices: pd.DataFrame,
+    save_to: Path | str | None = None
+) -> plt.Figure:
+    """Heatmap of individual prices relative to hourly mean."""
+
+    deviations = prices.sub(
+        prices.mean(axis=1), axis=0
+    ).T
+
+    max_abs = max(
+        float(deviations.abs().to_numpy().max()),
+        1e-9
+    )
+
+    spread = float(
+        (prices.max(axis=1) - prices.min(axis=1)).max()
+    )
+
+    fig, ax = plt.subplots(figsize=(12, 6))
+
+    im = ax.imshow(
+        deviations.to_numpy(),
+        aspect="auto",
+        cmap="RdBu_r",
+        vmin=-max_abs,
+        vmax=max_abs,
+        interpolation="nearest"
+    )
+
+    ax.set_yticks(range(len(deviations.index)))
+    ax.set_yticklabels(deviations.index)
+
+    ax.set_xticks(range(0, len(prices), 2))
+    ax.set_xticklabels(list(prices.index[::2]))
+
+    ax.set(
+        xlabel="Hour",
+        ylabel="Member",
+        title=(
+            "Member price minus hourly mean "
+            f"(maximum spread: {spread:.2f} DKK/kWh)"
+        )
+    )
+
+    fig.colorbar(
+        im, ax=ax,
+        label="Difference from hourly mean [DKK/kWh]"
+    )
+
+    return _finish(fig, save_to)
 
 
 def plot_duals(results: Results, data: InputData, save_to=None,
@@ -174,7 +273,7 @@ def plot_dp_sweep(table, experiments: dict, out: Path, prefix: str) -> None:
     n = len(experiments)
     fig, axes = plt.subplots(3, n, figsize=(5.5 * n, 10), squeeze=False, constrained_layout=True)
     for col, (name, (label, base, _)) in enumerate(experiments.items()):
-        t = table[(table["experiment"] == name) & (table["status"] == "OK")]
+        t = table[(table["experiment"] == name)& (table["status"].isin(("OK", "OPTIMAL")))]
         for model, g in t.groupby("model"):
             g = g.sort_values("parameter_value")
             kw = dict(color=_COLORS_Q2[model], marker=_MARKERS_Q2[model], label=model)

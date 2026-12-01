@@ -70,7 +70,17 @@ MODEL_VARIANTS = {
     "DP_dis":   dict(price_per_member=True,  bb="none"),
     "DP_bb":    dict(price_per_member=False, bb="eq"),
     "DP_disbb": dict(price_per_member=True,  bb="eq"),
+    # Budget balance with relaxed IR     
+    "DP_bb_softIR": dict(price_per_member=False,bb="eq",ir_mode="soft"),
+    "DP_disbb_softIR": dict(price_per_member=True,bb="eq",ir_mode="soft"),
 }
+
+def feeder_experiments_Q2(com) -> dict:
+    scales = [0.6, 0.8, 1.0, 1.2, 1.5, 2.0, 3.2, 4.0]
+
+    return {
+        "cap_scale": ("Feeder capacity scale", 1.0, {s: with_cap_scale(com, s) for s in scales})
+    }
 
 def contract_experiments_Q2(com) -> dict:
     """Q2 sweeps: penalty, posted-price bound, and capacity scale, one at a time."""
@@ -87,10 +97,22 @@ def contract_experiments_Q2(com) -> dict:
 
 def sensitivity_rows_Q2(com, experiments: dict, models=("DP", "DP_dis", "DP_bb", "DP_disbb"), verbose=False) -> pd.DataFrame:
     rows = []
+    # Model R does not depend on the contract terms.
+    res_R = Model(com, "R").build().solve()
     for name, (_, _, cases) in experiments.items():
         for value, variant in cases.items():
+            # Recalculate individual contracts for each variation.
+            res_I = Model(variant, "I").build().solve()
+            # Combined cost of each member's best outside option.
+            outside_sum = sum(
+                min(
+                    float(res_R.meta["members"].loc[cid, "total"]),
+                    float(res_I.meta["members"].loc[cid, "total"])
+                )
+                for cid in variant.member_ids
+            )
             resC = Model(variant, "C").build().solve()                       # reference: central dispatch (cheap LP)
-            rows.append({**_row(name, value, "C", variant, resC), "status": "OK"})
+            rows.append({**_row(name, value, "C", variant, resC), "status": resC.status, "outside_sum_DKK": outside_sum})
             for model in models:
                 kw = dict(MODEL_VARIANTS[model])
                 if name == "price_bound":
@@ -99,11 +121,23 @@ def sensitivity_rows_Q2(com, experiments: dict, models=("DP", "DP_dis", "DP_bb",
                 try:
                     res = Model(variant, "DP", verbose=verbose, **kw).build().solve()
                     row = _row(name, value, model, variant, res)
-                    row["status"] = "OK"
+                    row["status"] = res.status
                     row["budget_DKK"] = res.meta["metrics"]["manager_budget_DKK"]
-                except RuntimeError as e:                                    # no feasible solution: record it, keep going
-                    print("   no solution:", e)
-                    row = dict(experiment=name, parameter_value=value, model=model, status="NO SOLUTION")
+                    row["outside_sum_DKK"] = outside_sum
+                    row["solver_mip_gap"] = res.meta["metrics"]["solver_mip_gap"]
+
+                    # Additional results for relaxed-IR models.
+                    if "IR_shortfall_DKK" in res.meta["metrics"]:
+                        row["IR_shortfall_DKK"] = res.meta["metrics"]["IR_shortfall_DKK"]
+                        row["IR_blocking_count"] = res.meta["metrics"]["IR_blocking_count"]
+
+                        members = res.meta["members"]
+                        row["blocking_members"] = ", ".join(
+                            members.index[members["IR_slack_DKK"] > 1e-5]
+                        )
+                except RuntimeError as e:                                    # Solver failure or uncertified solution
+                    print("   optimization failed:", e)
+                    row = dict(experiment=name, parameter_value=value, model=model,status="FAILED",outside_sum_DKK=outside_sum,error=str(e))
                 rows.append(row)
     t = pd.DataFrame(rows)
 
@@ -111,4 +145,10 @@ def sensitivity_rows_Q2(com, experiments: dict, models=("DP", "DP_dis", "DP_bb",
     cost = t.pivot_table(index=key, columns="model", values="total_cost_DKK")
     idx = pd.MultiIndex.from_frame(t[key])
     t["loss_vs_C_DKK"] = t["total_cost_DKK"] - cost["C"].reindex(idx).to_numpy()      # efficiency cost of DP and its requirements
+    # Available aggregate benefit for satisfying individual rationality.
+    if "DP_bb" in cost.columns:
+        t["aggregate_IR_room_DKK"] = (
+            t["outside_sum_DKK"]
+            - cost["DP_bb"].reindex(idx).to_numpy()
+        )
     return t

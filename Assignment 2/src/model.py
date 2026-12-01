@@ -343,7 +343,7 @@ class Model():
     CONTRACTS = ("R", "I", "C", "DP")
 
     def __init__(self, com, contract="R", verbose=False, compl="bigM", price_bound=None, price_per_member=False, bb="none",
-                 run_name=None):
+                 run_name=None,ir_mode="none"):
         if contract not in self.CONTRACTS:
             raise ValueError(f"contract must be one of {self.CONTRACTS}")
         self.com  = com
@@ -357,6 +357,7 @@ class Model():
         self.manager = None      # manager's costs at the connection point (C only)
         self.price_per_member = price_per_member
         self.bb = bb
+        self.ir_mode = ir_mode #for relaxed IR mode
 
     """Build the model according to the specified contract type (R, I, C)."""
     def build(self):
@@ -446,9 +447,10 @@ class Model():
         capacity_limit = np.asarray(contract.capacity_limit_kW)
 
         m = self.m = gp.Model("Q2_DP")
-        m.Params.OutputFlag = 1 if self.verbose else 0
-        m.Params.TimeLimit = 120
+        m.Params.OutputFlag = 1 #if self.verbose else 0
+        m.Params.TimeLimit = 1200
         m.Params.MIPGap = 1e-3
+        m.Params.MIPFocus = 3
 
         # Bound the posted price. The default bound is also usable as a
         # dual-variable bound in the KKT reformulation.
@@ -568,6 +570,43 @@ class Model():
             - (grid_cost + exceedance_cost)
         )
 
+        if self.ir_mode == "soft":
+            
+            if self.bb != "eq":
+                raise ValueError("Soft IR requires budget balance")
+
+            # Solve both individual outside-option models.
+            res_R = Model(com, "R").build().solve()
+            res_I = Model(com, "I").build().solve()
+
+                # Lowest outside-option cost for each member.
+            self.ir_reference = {
+                cid: min(
+                    float(res_R.meta["members"].loc[cid, "total"]),
+                float(res_I.meta["members"].loc[cid, "total"])
+                )
+                for cid in com.member_ids
+            }
+
+        # One nonnegative slack variable per member.
+            self.ir_slack = m.addVars(
+                com.member_ids, lb=0, name="IR_slack"
+        )
+
+        # Relaxed individual-rationality constraints.
+            m.addConstrs(
+                (
+                    self.kkt[cid]["dual_cost"]
+                    <= self.ir_reference[cid] + self.ir_slack[cid]
+                    for cid in com.member_ids
+                ),
+                name="relaxed_IR"
+        )
+
+            self.total_ir_shortfall = gp.quicksum(
+                self.ir_slack[cid] for cid in com.member_ids
+        )
+
         community_objective = (
             gp.quicksum(
                 member_model.pv_cost + member_model.disutility
@@ -583,6 +622,7 @@ class Model():
                 name="budget_balance",
             )
 
+        self.community_objective = community_objective
         m.setObjective(community_objective, GRB.MINIMIZE)
 
         # Model C is a relaxation of DP. Its objective therefore provides a
@@ -613,6 +653,35 @@ class Model():
 
 
     def solve(self) -> Results:
+        if self.contract =="DP" and self.ir_mode == "soft":
+            # Stage 1: Minimize total IR shortfall.
+            self.m.setObjective(
+                self.total_ir_shortfall, GRB.MINIMIZE
+            )
+            self.m.optimize()
+
+            if self.m.SolCount == 0:
+                raise RuntimeError(
+                    f"IR stage 1: no feasible solution; "
+                    f"status {_status_name(self.m.Status)}"
+            )
+            self.ir_stage1_certified = self.m.Status == GRB.OPTIMAL
+            self.ir_stage1_bound = float(self.m.ObjBound)
+            self.ir_stage1_shortfall = float(self.m.ObjVal)
+
+            minimum_shortfall = self.total_ir_shortfall.getValue()
+
+            # Stage 2: Preserve the minimum shortfall
+            # and minimize community cost.
+            self.m.addConstr(
+                self.total_ir_shortfall <= minimum_shortfall + 1e-4,
+                name="minimum_IR_shortfall"
+            )
+
+            self.m.setObjective(
+                self.community_objective, GRB.MINIMIZE
+            )
+
         if self.contract in ("C", "DP"):
             self.m.optimize()
             if self.m.SolCount == 0:
@@ -670,6 +739,20 @@ class Model():
             members["payment"] = [self.pay[cid].getValue() for cid in members.index]
             members["settled_total"] = members["total"] + members["payment"]
 
+        if self.ir_mode == "soft":
+
+            members["outside_best_DKK"] = [
+                self.ir_reference[cid] for cid in members.index
+            ]
+
+            members["IR_benefit_DKK"] = (
+                members["outside_best_DKK"]
+                - members["settled_total"]
+            )
+
+            members["IR_slack_DKK"] = [
+                self.ir_slack[cid].X for cid in members.index
+            ]
         # ---- per-member hourly schedules (long format)
         frames = []
         for d in com.members:
@@ -698,9 +781,32 @@ class Model():
         )
         if self.contract == "DP":
             metrics["manager_budget_DKK"] = self.budget.getValue()
+            metrics["solver_mip_gap"] = float(self.m.MIPGap)
+            metrics["solver_runtime_s"] = float(self.m.Runtime)
+            
+        if self.ir_mode == "soft":
+            metrics["IR_shortfall_DKK"] = float(
+                sum(self.ir_slack[cid].X for cid in com.member_ids)
+            )
+
+            metrics["IR_blocking_count"] = sum(
+                self.ir_slack[cid].X > 1e-5
+                for cid in com.member_ids
+            )
+            metrics["IR_stage1_shortfall_DKK"] = self.ir_stage1_shortfall
+            metrics["IR_stage1_bound_DKK"] = self.ir_stage1_bound
+            metrics["IR_stage1_certified"] = float(self.ir_stage1_certified)
+        status = (
+                _status_name(self.m.Status)
+                if self.contract in ("C", "DP")
+                else "OPTIMAL"
+            )
+        if self.contract == "DP" and self.ir_mode == "soft":
+            if not self.ir_stage1_certified:
+                status = "UNCERTIFIED_IR"
         question_prefix = "Q1" if self.contract in ("R", "I", "C") else "Q2"
         question = self.run_name if self.run_name is not None else f"{question_prefix}_{self.contract}"
-        return Results(question=question, status="OPTIMAL",
+        return Results(question=question, status=status,
                        objective=metrics["total_cost_DKK"], hourly=hourly,
                        meta=dict(metrics=metrics, members=members, schedules=schedules, solutions=sol, prices=prices if self.contract == "DP" else None))
 

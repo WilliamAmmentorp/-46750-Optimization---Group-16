@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 import matplotlib.pyplot as plt
+import pandas as pd
 
 from src.settlement import settle_Q1
 from src import plotting as plot
@@ -24,7 +25,7 @@ from src.model import (
 )
 
 from src.data_loader import load_community, list_communities
-from src.sensitivity import sensitivity_rows_Q1, contract_experiments_Q1, sensitivity_rows_Q2, contract_experiments_Q2
+from src.sensitivity import sensitivity_rows_Q1, contract_experiments_Q1, sensitivity_rows_Q2, contract_experiments_Q2, feeder_experiments_Q2
 
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
 
@@ -35,15 +36,70 @@ def _plot_and_save_schedule(results, com, out: Path, model_type: str) -> None:
     # community level: what the DSO sees, and who shifts
     plot.plot_import_vs_cap(results, out / "aggregate_import_vs_cap.png")
     if model_type.startswith("DP"):
-        plot.plot_schedule(results, com.members[0], out / "aggregate_schedule.png",
-                   price_col="posted_price", price_label="DP: posted price x")
+        prices = results.meta["prices"]
+        is_discriminatory = model_type in ("DP_dis", "DP_disbb")
 
-        # representative members: schedule and duals, as in Assignment 1
-        for cid in ("C1", "C1_PVB", "C4", "C4_PVB"):
+        # Aggregate schedule
+        plot.plot_schedule(
+            results, com.members[0],
+            out / "aggregate_schedule.png",
+            price_col="posted_price",
+            price_label="Mean posted price" if is_discriminatory
+                        else "Common posted price"
+        )
+
+        # Plot all 16 members for discriminatory pricing
+        representatives = ("C1", "C1_PVB", "C4", "C4_PVB")
+        member_ids = com.member_ids if is_discriminatory else representatives
+
+        for cid in member_ids:
             d = com.member(cid)
-            r = plot.member_results(results, d, price=results.hourly["posted_price"].to_numpy())
-            plot.plot_schedule(r, d, out / f"schedule_{cid}.png", price_col="posted_price", price_label="DP: posted price x")
-            plot.plot_duals(r, d, out / f"duals_{cid}.png")
+
+            # Actual price paid by this member
+            r = plot.member_results(
+                results, d, price=prices[cid].to_numpy()
+            )
+
+            plot.plot_schedule(
+                r, d,
+                out / f"schedule_{cid}.png",
+                price_col="posted_price",
+                price_label=f"Posted price: {cid}"
+            )
+
+            if cid in representatives:
+                plot.plot_duals(
+                    r, d, out / f"duals_{cid}.png"
+                )
+
+        if is_discriminatory:
+            # Plot all 16 price profiles
+            plot.plot_all_member_prices(
+                prices,
+                out / "all_member_price_profiles.png"
+            )
+
+            # Heatmap of differences between member prices
+            plot.plot_price_discrimination(
+                prices,
+                out / "price_discrimination.png"
+            )
+
+            # CSV with individual prices, mean and spread
+            detailed_prices = prices.copy()
+            detailed_prices.insert(
+                0, "hourly_mean_price",
+                prices.mean(axis=1)
+            )
+            detailed_prices["hourly_price_spread"] = (
+                prices.max(axis=1) - prices.min(axis=1)
+            )
+
+            detailed_prices.to_csv(
+                out / f"{results.question}_price_discrimination.csv",
+                index_label="hour"
+            )
+
     else:
         plot.plot_schedule(results, com.members[0], out / "aggregate_schedule.png")
 
@@ -85,6 +141,17 @@ def run_Q2_sensitivity(com, out: Path,) -> None:
     plot.plot_dp_sweep(table, experiments, out, "Q2_sensitivity")
     print(table.round(2).to_string(index=False))
 
+def run_Q2_feeder_sensitivity(com, out: Path,) -> None:
+    """Sweep different DP models; solve DP, DP_dis, DP_bb, and DP_disbb."""
+    # Experiment: price_bound for Model. Penality for the new arrangement.
+    experiments = feeder_experiments_Q2(com)
+    models = ("DP", "DP_bb", "DP_bb_softIR", "DP_disbb_softIR")
+    table = sensitivity_rows_Q2(com, experiments, models=models)
+    table.to_csv(out / "Q2_feeder_sensitivity_results.csv", index=False)
+    plot_models = ("C", "DP", "DP_bb")
+    plot.plot_dp_sweep(table[table["model"].isin(plot_models)],experiments, out, "Q2_feeder_sensitivity" )
+    print(table.round(2).to_string(index=False))
+
 def _build_and_run_model(com, out: Path, model_type: str, run_name: str) -> Results:
     if model_type == "DP_dis":
         print("Running DP with price per member")
@@ -95,10 +162,22 @@ def _build_and_run_model(com, out: Path, model_type: str, run_name: str) -> Resu
     elif model_type == "DP_disbb":
         print("Running DP with price per member and budget balance")
         model = Model(com, "DP", price_per_member=True, bb="eq", run_name=run_name)
+    elif model_type == "DP_bb_softIR":
+        print("Running DP with budget balance and relaxed IR")
+        model = Model(
+            com, "DP", bb="eq",
+            ir_mode="soft", run_name=run_name
+        )
+    elif model_type == "DP_disbb_softIR":
+        print("Running discriminatory DP with budget balance and relaxed IR")
+        model = Model(
+            com, "DP", price_per_member=True,
+            bb="eq", ir_mode="soft", run_name=run_name
+        )
     else:
         model = Model(com, model_type, run_name=run_name)
     model.build()
-    if model_type in ("DP_bb", "DP_disbb"):
+    if model_type in ("DP_bb", "DP_disbb", "DP_bb_softIR", "DP_disbb_softIR"):
         print(model.m.getConstrByName("budget_balance"))
     try:
         results = model.solve()
@@ -123,7 +202,9 @@ def main() -> None:
              "Q2_DP_dis": "DP_dis",
              "Q2_DP_bb": "DP_bb",
              "Q2_DP_disbb": "DP_disbb",
-             "Q2_sens": run_Q2_sensitivity,
+             "Q2_DP_bb_softIR": "DP_bb_softIR",
+             "Q2_DP_disbb_softIR": "DP_disbb_softIR",
+             "Q2_feeder_sens": "run_Q2_feeder_sensitivity"
              }
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -151,6 +232,8 @@ def main() -> None:
             run_Q1_settlement(com, out)
         elif args.model == "Q2_sens":
             run_Q2_sensitivity(com, out)
+        elif args.model == "Q2_feeder_sens":
+            run_Q2_feeder_sensitivity(com, out)
         else:
             _build_and_run_model(com, out, MODEL[args.model], args.model)
         return
