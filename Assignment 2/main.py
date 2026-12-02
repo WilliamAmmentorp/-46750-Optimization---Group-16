@@ -41,7 +41,7 @@ def _plot_and_save_schedule(results, com, out: Path, model_type: str) -> None:
         # representative members: schedule and duals, as in Assignment 1
         for cid in ("C1", "C1_PVB", "C4", "C4_PVB"):
             d = com.member(cid)
-            r = plot.member_results(results, d, price=results.hourly["posted_price"].to_numpy())
+            r = plot.member_results(results, d, price=results.meta["prices"][cid].to_numpy())
             plot.plot_schedule(r, d, out / f"schedule_{cid}.png", price_col="posted_price", price_label="DP: posted price x")
             plot.plot_duals(r, d, out / f"duals_{cid}.png")
     else:

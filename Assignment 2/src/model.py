@@ -83,7 +83,7 @@ def add_kkt(m, mm, x, tag, compl="bigM", M=None):
     if compl not in ("bigM", "sos1"):
         raise ValueError("compl must be 'bigM' or 'sos1'")
 
-    M = M or dict(dual=20.0, primal=5.0)
+    M = M or dict(dual=30.0, primal=10.0)
     dual_bound = M["dual"]
     primal_bound = M["primal"]
     m.update()
