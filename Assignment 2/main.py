@@ -23,7 +23,7 @@ from src.model import Results, Model, VARIANTS, load_scenarios, reference_costs_
 
 from src.data_loader import load_community, list_communities
 from src.sensitivity import (sensitivity_rows_Q1, contract_experiments_Q1, sensitivity_rows_Q2, contract_experiments_Q2,
-                             sensitivity_rows_Q3, contract_experiments_Q3, reference_models_Q3)
+                             feeder_experiments_Q2, sensitivity_rows_Q3, contract_experiments_Q3, reference_models_Q3)
 from src.q3_figures import plot_sdp_sweep
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
 
@@ -34,15 +34,70 @@ def _plot_and_save_schedule(results, com, out: Path, model_type: str) -> None:
     # community level: what the DSO sees, and who shifts
     plot.plot_import_vs_cap(results, out / "aggregate_import_vs_cap.pdf")
     if model_type.startswith("DP"):
-        plot.plot_schedule(results, com.members[0], out / "aggregate_schedule.pdf",
-                   price_col="posted_price", price_label="DP: posted price x")
+        prices = results.meta["prices"]
+        is_discriminatory = model_type in ("DP_dis", "DP_disbb", "DP_disbb_softIR")
 
-        # representative members: schedule and duals, as in Assignment 1
-        for cid in ("C1", "C1_PVB", "C4", "C4_PVB"):
+        # Aggregate schedule
+        plot.plot_schedule(
+            results, com.members[0],
+            out / "aggregate_schedule.png",
+            price_col="posted_price",
+            price_label="Mean posted price" if is_discriminatory
+                        else "Common posted price"
+        )
+
+        # Plot all 16 members for discriminatory pricing
+        representatives = ("C1", "C1_PVB", "C4", "C4_PVB")
+        member_ids = com.member_ids if is_discriminatory else representatives
+
+        for cid in member_ids:
             d = com.member(cid)
-            r = plot.member_results(results, d, price=results.meta["prices"][cid].to_numpy())
-            plot.plot_schedule(r, d, out / f"schedule_{cid}.pdf", price_col="posted_price", price_label="DP: posted price x")
-            plot.plot_duals(r, d, out / f"duals_{cid}.pdf")
+
+            # Actual price paid by this member
+            r = plot.member_results(
+                results, d, price=prices[cid].to_numpy()
+            )
+
+            plot.plot_schedule(
+                r, d,
+                out / f"schedule_{cid}.png",
+                price_col="posted_price",
+                price_label=f"Posted price: {cid}"
+            )
+
+            if cid in representatives:
+                plot.plot_duals(
+                    r, d, out / f"duals_{cid}.png"
+                )
+
+        if is_discriminatory:
+            # Plot all 16 price profiles
+            plot.plot_all_member_prices(
+                prices,
+                out / "all_member_price_profiles.png"
+            )
+
+            # Heatmap of differences between member prices
+            plot.plot_price_discrimination(
+                prices,
+                out / "price_discrimination.png"
+            )
+
+            # CSV with individual prices, mean and spread
+            detailed_prices = prices.copy()
+            detailed_prices.insert(
+                0, "hourly_mean_price",
+                prices.mean(axis=1)
+            )
+            detailed_prices["hourly_price_spread"] = (
+                prices.max(axis=1) - prices.min(axis=1)
+            )
+
+            detailed_prices.to_csv(
+                out / f"{results.question}_price_discrimination.csv",
+                index_label="hour"
+            )
+
     else:
         plot.plot_schedule(results, com.members[0], out / "aggregate_schedule.pdf")
 
@@ -95,6 +150,20 @@ def run_Q2_sensitivity(com, out: Path,) -> None:
     plot.plot_dp_sweep(table, experiments, out, "Q2_sensitivity")
     print(table.round(2).to_string(index=False))
     
+# QUESTION 2: feeder sensitivity
+
+def run_Q2_feeder_sensitivity(com, out: Path) -> None:
+    """Sweep feeder capacity for uniform dynamic pricing models."""
+    experiments = feeder_experiments_Q2(com)
+    table = sensitivity_rows_Q2(com, experiments, models=("DP", "DP_bb", "DP_bb_softIR"), out=out)
+    table.to_csv(out / "Q2_feeder_sensitivity_results.csv", index=False)
+    plot.plot_dp_sweep(table, experiments, out, "Q2_feeder_sensitivity")
+    plot.plot_IR_satisfaction(table, out)
+    scales = table.loc[(table["model"] == "DP_bb") & (table["status"].isin(("OPTIMAL", "TIME_LIMIT"))), "parameter_value"].tolist()
+    if scales:
+        plot.plot_feeder_capacity_profiles(out, model="DP_bb", scales=scales)
+    print(table.round(4).to_string(index=False))
+
 # QUESTION 3:
 
 def _evaluate_SDP(model, com, out: Path, tag: str, results: Results) -> None:
@@ -132,9 +201,12 @@ def run_Q3_sensitivity(com, out: Path, args) -> None:
 # BUILDING MODEL
 
 def _build_and_run_model(com, out: Path, variant: str, args) -> Results:
-    model = Model.from_variant(com, variant, verbose=args.verbose, N=args.N, pool=args.pool,
-                               time_limit=args.tl, mip_gap=args.gap,
-                               lam=args.lam, phi=args.phi, eps=args.eps, gamma=args.gamma, phi_b=args.phi_b)
+    if variant in ("DP_bb_softIR", "DP_disbb_softIR"):
+        model = Model.from_variant(com, variant, verbose=args.verbose, run_name=out.name)
+    else:
+        model = Model.from_variant(com, variant, verbose=args.verbose, N=args.N, pool=args.pool,
+                                   time_limit=args.tl, mip_gap=args.gap,
+                                   lam=args.lam, phi=args.phi, eps=args.eps, gamma=args.gamma, phi_b=args.phi_b)
     print(f"Running {variant}: contract={model.contract}")
     
     model.build()
@@ -174,6 +246,9 @@ def main() -> None:
              "Q2_DP_dis": "DP_dis",
              "Q2_DP_bb": "DP_bb",
              "Q2_DP_disbb": "DP_disbb",
+             "Q2_DP_bb_softIR": "DP_bb_softIR",
+             "Q2_DP_disbb_softIR": "DP_disbb_softIR",
+             "Q2_feeder_sens": run_Q2_feeder_sensitivity,
              "Q2_sens": run_Q2_sensitivity,
             #  Question 3: SDP models
              "Q3_D": "SDP_D", 
@@ -223,6 +298,8 @@ def main() -> None:
             run_Q1_validation(com, out)
         elif args.model == "Q2_sens":
             run_Q2_sensitivity(com, out)
+        elif args.model == "Q2_feeder_sens":
+            run_Q2_feeder_sensitivity(com, out)
         elif args.model == "Q3_sens":
             run_Q3_sensitivity(com, out, args)
         else:

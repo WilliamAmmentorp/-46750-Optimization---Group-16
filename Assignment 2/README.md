@@ -64,11 +64,44 @@ Without `--model`, `python main.py` just loads the community and prints a summar
 
 | Task | Command | What it produces |
 |---|---|---|
-| DP: posted price, no budget balance | `python main.py --model Q2_DP` | Result files, `inputs.pdf`, `aggregate_import_vs_cap.pdf`, `aggregate_schedule.pdf` (with posted price), `schedule_<member>.pdf`, `duals_<member>.pdf` |
-| DP_dis: one posted price per member | `python main.py --model Q2_DP_dis` | Same as above |
-| DP_bb: single posted price with budget balance | `python main.py --model Q2_DP_bb` | Same as above (the budget-balance constraint is printed) |
-| DP_disbb: price per member and budget balance | `python main.py --model Q2_DP_disbb` | Same as above |
-| Sensitivity of all four DP variants (penalty, price bound X, cap scale) | `python main.py --model Q2_sens` | `Q2_sensitivity_results.csv` (incl. manager budget and loss vs C) and sweep plots `Q2_sensitivity_*.pdf` |
+| DP: posted price, no budget balance | `python main.py --model Q2_DP` | Result files, `inputs.pdf`, `aggregate_import_vs_cap.pdf`, `aggregate_schedule.png` (with posted price), `schedule_<member>.png`, `duals_<member>.png` |
+| DP_dis: one posted price per member | `python main.py --model Q2_DP_dis` | Same as above, including all member schedules, individual price profiles and price discrimination heatmap |
+| DP_bb: single posted price with budget balance | `python main.py --model Q2_DP_bb` | Same as DP (the budget-balance constraint is printed) |
+| DP_disbb: price per member and budget balance | `python main.py --model Q2_DP_disbb` | Same as DP_dis (the budget-balance constraint is printed) |
+| DP_bb_softIR: single posted price with budget balance and relaxed IR | `python main.py --model Q2_DP_bb_softIR` | Result files and plots, including individual benefits, IR slacks and total IR shortfall |
+| DP_disbb_softIR: price per member with budget balance and relaxed IR | `python main.py --model Q2_DP_disbb_softIR` | Same as above, including individual price profiles and price discrimination |
+| Sensitivity of the four original DP variants (penalty, price bound X, cap scale) | `python main.py --model Q2_sens` | `Q2_sensitivity_results.csv` and sweep plots in PNG and PDF formats |
+| Feeder capacity sensitivity (DP, DP_bb, DP_bb_softIR) | `python main.py --model Q2_feeder_sens` | `Q2_feeder_sensitivity_results.csv`, sensitivity plots, IR satisfaction plots and feeder capacity profiles |
+
+**Q2 solver settings**
+
+- Time limit: 600 s for the original DP models and 120 s for relaxed IR and sensitivity experiments.
+- MIP gap tolerance: 0.001 (0.1%).
+- IR penalty coefficient: rho = 100 (`self.ir_penalty` in `src/model.py`).
+- IR benchmark: cheapest outside option (R or I).
+
+**Extra Q2 figures** (from the saved CSVs, no optimisation):
+
+```bash
+python -c "from src.plotting import plot_feeder_capacity_profiles_by_model; plot_feeder_capacity_profiles_by_model('results/Q2_feeder_sens')"
+```
+
+Produces `Q2_feeder_capacity_profiles_by_model.png` in `results/Q2_feeder_sens/`.
+
+**Q2 IR penalty sensitivity (Appendix A.c)**
+
+The penalty coefficient sweep uses Big-M complementarity, a time limit of 120 seconds and rho = {1, 10, 25, 50, 100}.
+
+Run in PowerShell:
+
+```powershell
+foreach ($rho in 1,10,25,50,100) {
+    Write-Host "`n--- rho = $rho ---"
+    python -c "from src.data_loader import load_community; from src.model import Model; m = Model(load_community('base'), 'DP', bb='eq', ir_mode='soft', compl='bigM'); m.ir_penalty = $rho; r = m.build().solve(); print(r.meta['metrics'])"
+}
+```
+
+The output includes community cost, IR shortfall, the number of members violating IR and the MIP gap.
 
 ### Question 3 – Stochastic dual-price (SDP) models
 
@@ -130,3 +163,6 @@ in `results/Q3/` if the corresponding earlier run files exist.
 
 - Sensitivity runs and all Q3 runs solve many MIPs and can take a long time; use `--tl` and `--gap` to trade accuracy for speed.
 - Results are written to `results/`, which is created automatically.
+- Q2 solver settings are defined in `src/model.py` and `src/sensitivity.py`.
+- Solutions obtained at the computational time limit are not necessarily globally optimal.
+- Alternative optimal solutions may yield different posted prices, settlements and IR results despite identical community costs.
