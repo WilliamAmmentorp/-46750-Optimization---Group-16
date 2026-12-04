@@ -4,10 +4,7 @@ Every function returns the ``Figure`` and optionally saves it, so the same code 
 script (``python main.py``) and in a notebook (``plot_schedule(results, data);``).
 """
 from __future__ import annotations
-<<<<<<< HEAD
 
-=======
->>>>>>> Q2_relaxed_IR
 import math
 from pathlib import Path
 import matplotlib.pyplot as plt
@@ -359,9 +356,6 @@ def plot_dp_sweep(table, experiments: dict, out: Path, prefix: str) -> None:
         axes[1, col].set(title=f"Efficiency loss relative to C: {label}", ylabel="DP cost - C cost [DKK]")
         axes[2, col].set(xlabel=label, ylabel="payments - manager cost [DKK]", title="Budget imbalance (0 = balanced)")
         axes[0, col].legend(fontsize=8)
-<<<<<<< HEAD
-    fig.savefig(out / f"{prefix}.pdf", dpi=150)
-=======
 
     fig.savefig(out / f"{prefix}.png", dpi=150)
     fig.savefig(out / f"{prefix}.pdf")
@@ -423,7 +417,6 @@ def plot_IR_satisfaction(table, out: Path) -> None:
     fig.tight_layout()
     fig.savefig(out / "Q2_IR_satisfaction.png", dpi=300)
     fig.savefig(out / "Q2_IR_satisfaction.pdf")
->>>>>>> Q2_relaxed_IR
     plt.close(fig)
 
 

@@ -362,6 +362,8 @@ VARIANTS = {
     "DP_dis":   ("DP", dict(price_per_member=True)),
     "DP_bb":    ("DP", dict(bb="eq")),
     "DP_disbb": ("DP", dict(price_per_member=True, bb="eq")),
+    "DP_bb_softIR": ("DP", dict(bb="eq", ir_mode="soft")),
+    "DP_disbb_softIR": ("DP", dict(price_per_member=True, bb="eq", ir_mode="soft")),
     # Question 3 (stochastic DP)
     "SDP_D":      ("SDP", dict(deterministic=True)),                 # N=1, theta=1: must reproduce DP_bb
     "SDP_RN":     ("SDP", {}),                                        # risk-neutral, E[budget] = 0
@@ -378,7 +380,6 @@ class Model():
     CONTRACTS = ("R", "I", "C", "DP", "SDP")
     RISK_MODES = ("expected", "cvar", "chance")
 
-<<<<<<< HEAD
     def __init__(self, com, contract="R", verbose=False, compl="bigM", price_bound=None, 
                  price_per_member=False, bb="none",
                  beta=None, alpha=None, cap_scale=1.0, own_flows=False, # Model C
@@ -390,10 +391,6 @@ class Model():
                  lam=0.5, phi=0.8, eps=0.2, gamma=5.0, phi_b=0.8,
                  time_limit=None, mip_gap=None, run_name=None):
         
-=======
-    def __init__(self, com, contract="R", verbose=False, compl="bigM", price_bound=None, price_per_member=False, bb="none",
-                 run_name=None,ir_mode="none"):
->>>>>>> Q2_relaxed_IR
         if contract not in self.CONTRACTS:
             raise ValueError(f"contract must be one of {self.CONTRACTS}")
 
@@ -408,7 +405,6 @@ class Model():
         self.manager = None      # manager's costs at the connection point (C only)
         self.price_per_member = price_per_member
         self.bb = bb
-<<<<<<< HEAD
         # Contract C attributes
         self.beta, self.alpha, self.cap_scale, self.own_flows = beta, alpha, cap_scale, own_flows
         # SDP attributes
@@ -416,10 +412,8 @@ class Model():
         self.objective, self.cap_mode, self.budget_mode, self.ir_mode = objective, cap_mode, budget_mode, ir_mode
         self.lam, self.phi, self.eps, self.gamma, self.phi_b = lam, phi, eps, gamma, phi_b
         self.time_limit, self.mip_gap = time_limit, mip_gap
-=======
         self.ir_mode = ir_mode #for relaxed IR mode
         self.ir_penalty = 100.0 #penalty mode used for relaxed IR mode 
->>>>>>> Q2_relaxed_IR
 
     @classmethod
     def from_variant(cls, com, name, **opts):
@@ -822,7 +816,6 @@ class Model():
         self.build_time = time.time() - t0
 
     def solve(self) -> Results:
-<<<<<<< HEAD
         if self.contract == "SDP":
             t0 = time.time()
             self.m.optimize()
@@ -830,7 +823,6 @@ class Model():
             if self.m.SolCount == 0:
                 raise RuntimeError(f"SDP: status {_status_name(self.m.Status)}, no solution")
             return self._package_SDP()
-=======
         if self.contract == "DP" and self.ir_mode == "soft" and self.ir_penalty is None:
             # Stage 1: Minimize total IR shortfall.
             self.m.Params.TimeLimit = 120
@@ -878,7 +870,6 @@ class Model():
                     GRB.MINIMIZE
                 )
 
->>>>>>> Q2_relaxed_IR
         if self.contract in ("C", "DP"):
             self.m.optimize()
             if self.m.SolCount == 0:

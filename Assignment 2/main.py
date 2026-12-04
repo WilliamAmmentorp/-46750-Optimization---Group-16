@@ -22,7 +22,7 @@ from src import plotting as plot
 from src.model import Results, Model, VARIANTS, load_scenarios, reference_costs_all, summarize
 
 from src.data_loader import load_community, list_communities
-from src.sensitivity import (sensitivity_rows_Q1, contract_experiments_Q1, sensitivity_rows_Q2, contract_experiments_Q2,
+from src.sensitivity import (sensitivity_rows_Q1, contract_experiments_Q1, sensitivity_rows_Q2, contract_experiments_Q2, feeder_experiments_Q2,
                              sensitivity_rows_Q3, contract_experiments_Q3, reference_models_Q3)
 from src.q3_figures import plot_sdp_sweep
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
@@ -37,7 +37,7 @@ def _plot_and_save_schedule(results, com, out: Path, model_type: str) -> None:
         plot.plot_schedule(results, com.members[0], out / "aggregate_schedule.pdf",
                    price_col="posted_price", price_label="DP: posted price x")
         prices = results.meta["prices"]
-        is_discriminatory = model_type in ("DP_dis", "DP_disbb")
+        is_discriminatory = model_type in ("DP_dis", "DP_disbb", "DP_disbb_softIR")
 
         # Aggregate schedule
         plot.plot_schedule(
@@ -54,7 +54,14 @@ def _plot_and_save_schedule(results, com, out: Path, model_type: str) -> None:
 
         for cid in member_ids:
             d = com.member(cid)
-            r = plot.member_results(results, d, price=results.meta["prices"][cid].to_numpy())
+            if is_discriminatory:
+                r = plot.member_results(results, d, price=results.meta["prices"][cid].to_numpy())
+            elif model_type in ("DP_dis", "DP_disbb", "DP_disbb_softIR"):
+                r = plot.member_results(results, d, price=results.meta["prices"][cid].to_numpy())
+            elif model_type == "DP_bb_softIR":
+                r = plot.member_results(results, d, price=results.hourly["posted_price"].to_numpy())
+            else:
+                r = plot.member_results(results, d, price=results.meta["prices"][cid].to_numpy())
             plot.plot_schedule(r, d, out / f"schedule_{cid}.pdf", price_col="posted_price", price_label="DP: posted price x")
             plot.plot_duals(r, d, out / f"duals_{cid}.pdf")
         
@@ -96,7 +103,10 @@ def _plot_and_save_schedule(results, com, out: Path, model_type: str) -> None:
         # representative members: schedule and duals, as in Assignment 1
         for cid in ("C1", "C1_PVB", "C4", "C4_PVB"):
             d = com.member(cid)
-            r = plot.member_results(results, d)
+            if model_type == "DP_bb_softIR":
+                r = plot.member_results(results, d, price=results.hourly["posted_price"].to_numpy())
+            else:
+                r = plot.member_results(results, d)
             plot.plot_schedule(r, d, out / f"schedule_{cid}.pdf")
             plot.plot_duals(r, d, out / f"duals_{cid}.pdf")
 
@@ -141,6 +151,18 @@ def run_Q2_sensitivity(com, out: Path,) -> None:
     table.to_csv(out / "Q2_sensitivity_results.csv", index=False)
     plot.plot_dp_sweep(table, experiments, out, "Q2_sensitivity")
     print(table.round(2).to_string(index=False))
+
+def run_Q2_feeder_sensitivity(com, out: Path) -> None:
+    """Sweep feeder capacity for uniform dynamic pricing models."""
+    experiments = feeder_experiments_Q2(com)
+    table = sensitivity_rows_Q2(com, experiments, models=("DP", "DP_bb", "DP_bb_softIR"), out=out)
+    table.to_csv(out / "Q2_feeder_sensitivity_results.csv", index=False)
+    plot.plot_dp_sweep(table, experiments, out, "Q2_feeder_sensitivity")
+    plot.plot_IR_satisfaction(table, out)
+    scales = table.loc[(table["model"] == "DP_bb") & (table["status"].isin(("OPTIMAL", "TIME_LIMIT"))), "parameter_value"].tolist()
+    if scales:
+        plot.plot_feeder_capacity_profiles(out, model="DP_bb", scales=scales)
+    print(table.round(4).to_string(index=False))
 
 def run_Q2_member_comparison(out: Path) -> None:
     """Plot individual gains and community costs across Q1 and Q2 models."""
@@ -276,14 +298,36 @@ def run_Q3_sensitivity(com, out: Path, args) -> None:
 # BUILDING MODEL
 
 def _build_and_run_model(com, out: Path, variant: str, args) -> Results:
-    model = Model.from_variant(com, variant, verbose=args.verbose, N=args.N, pool=args.pool,
-                               time_limit=args.tl, mip_gap=args.gap,
-                               lam=args.lam, phi=args.phi, eps=args.eps, gamma=args.gamma, phi_b=args.phi_b)
+
+    # Extra options coming from the old relaxed-IR branch
+    extra_opts = {}
+
+    if variant in ("DP_bb_softIR", "DP_disbb_softIR"):
+        extra_opts["ir_mode"] = "soft"
+
+    model = Model.from_variant(
+        com,
+        variant,
+        verbose=args.verbose,
+        N=args.N,
+        pool=args.pool,
+        time_limit=args.tl,
+        mip_gap=args.gap,
+        lam=args.lam,
+        phi=args.phi,
+        eps=args.eps,
+        gamma=args.gamma,
+        phi_b=args.phi_b,
+        **extra_opts,
+    )
+
     print(f"Running {variant}: contract={model.contract}")
-    
+
     model.build()
+
     if model.contract == "DP" and model.bb == "eq":
         print(model.m.getConstrByName("budget_balance"))
+
     try:
         results = model.solve()
     except NotImplementedError as e:
@@ -291,48 +335,32 @@ def _build_and_run_model(com, out: Path, variant: str, args) -> Results:
         return None
 
     tag = f"N{len(model.scenarios)}" if model.contract == "SDP" else ""
+
     results.save(out, tag=tag)
-    
+
     # Plot the results
     if model.contract in ("R", "I", "C", "DP"):
         _plot_and_save_schedule(results, com, out, variant)
+
     elif model.contract == "SDP":
-        plot.plot_import_vs_cap(results, out / f"aggregate_import_vs_cap_{tag}.png"); plt.close("all")
+        plot.plot_import_vs_cap(
+            results,
+            out / f"aggregate_import_vs_cap_{tag}.png"
+        )
+        plt.close("all")
+
         if not args.no_eval:
             _evaluate_SDP(model, com, out, tag, results)
-        if variant == "SDP_D" and args.validate:      # N=1, theta=1 must reproduce DP with budget balance
+
+        if variant == "SDP_D" and args.validate:
             q2 = Model(com, "DP", bb="eq").build().solve().objective
-            print(f"SDP_D: {results.objective:.4f} DKK | DP_bb: {q2:.4f} DKK | diff {abs(results.objective - q2):.4g}")
+            print(
+                f"SDP_D: {results.objective:.4f} DKK | "
+                f"DP_bb: {q2:.4f} DKK | "
+                f"diff {abs(results.objective - q2):.4g}"
+            )
 
     return results
-
-# def _build_and_run_model(com, out: Path, model_type: str, run_name: str) -> Results:
-#     if model_type == "DP_dis":
-#         print("Running DP with price per member")
-#         model = Model(com, "DP", price_per_member=True, run_name=run_name)
-#     elif model_type == "DP_bb":
-#         print("Running DP with budget balance")
-#         model = Model(com, "DP", bb="eq", run_name=run_name)
-#     elif model_type == "DP_disbb":
-#         print("Running DP with price per member and budget balance")
-#         model = Model(com, "DP", price_per_member=True, bb="eq", run_name=run_name)
-#     elif model_type == "DP_bb_softIR":
-#         print("Running DP with budget balance and relaxed IR")
-#         model = Model(
-#             com, "DP", bb="eq",
-#             ir_mode="soft", compl="bigM", run_name=run_name
-#         )
-#     elif model_type == "DP_disbb_softIR":
-#         print("Running discriminatory DP with budget balance and relaxed IR")
-#         model = Model(
-#             com, "DP", price_per_member=True,
-#             bb="eq", ir_mode="soft", compl="bigM", run_name=run_name
-#         )
-#     else:
-#         model = Model(com, model_type, run_name=run_name)
-#     model.build()
-#     if model_type in ("DP_bb", "DP_disbb", "DP_bb_softIR", "DP_disbb_softIR"):
-
 
 def main() -> None:
     MODEL = {"Q1_R": "R", 
@@ -348,6 +376,9 @@ def main() -> None:
              "Q2_DP_disbb": "DP_disbb",
              "Q2_sens": run_Q2_sensitivity,
              "Q2_member_comparison": "Q2_member_comparison",
+             "Q2_DP_bb_softIR": "DP_bb_softIR",
+             "Q2_DP_disbb_softIR": "DP_disbb_softIR",
+             "Q2_feeder_sens": "run_Q2_feeder_sensitivity",
             #  Question 3: SDP models
              "Q3_D": "SDP_D", 
              "Q3_RN": "SDP_RN", 
@@ -358,9 +389,7 @@ def main() -> None:
              "Q3_IR": "SDP_IR", 
              "Q3_IRall": "SDP_IRall",
              "Q3_sens": run_Q3_sensitivity,
-             "Q2_DP_bb_softIR": "DP_bb_softIR",
-             "Q2_DP_disbb_softIR": "DP_disbb_softIR",
-             "Q2_feeder_sens": "run_Q2_feeder_sensitivity"
+
              }
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -401,10 +430,10 @@ def main() -> None:
             run_Q2_sensitivity(com, out)
         elif args.model == "Q2_member_comparison":
             run_Q2_member_comparison(out)
-        elif args.model == "Q3_sens":
-            run_Q3_sensitivity(com, out, args)
         elif args.model == "Q2_feeder_sens":
             run_Q2_feeder_sensitivity(com, out)
+        elif args.model == "Q3_sens":
+            run_Q3_sensitivity(com, out, args)
         else:
             _build_and_run_model(com, out, MODEL[args.model], args)
         return
@@ -425,28 +454,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
-
-
-# INSERT IN README.md later
-
-# Question 1
-# \item 1 + 6: run ' bash
-# python main.py --model Q1_R
-# '
-# \item 2: run ' bash
-# python main.py --model Q1_I
-# '
-# \item 3 + 6: run ' bash
-# python main.py --model Q1_C
-# '
-# \item 5: run ' bash
-# python main.py --model Q1_sens
-# '
-
-
-# Question 2
-# \item 1 - 3: run ' bash
-# python main.py --model Q2_DP
-# '
-# \item 2:
