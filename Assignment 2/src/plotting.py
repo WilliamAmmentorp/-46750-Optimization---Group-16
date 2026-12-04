@@ -303,6 +303,64 @@ def plot_dp_sweep(table, experiments: dict, out: Path, prefix: str) -> None:
     fig.savefig(out / f"{prefix}.pdf")
     plt.close(fig)
 
+def plot_IR_satisfaction(table, out: Path) -> None:
+    """Compare IR satisfaction across feeder capacity scales."""
+
+    fig, ax = plt.subplots(figsize=(8, 4))
+
+    models = {
+        "DP": r"$\mathcal{DP}$",
+        "DP_bb": r"$\mathcal{DP}^{BB}$",
+        "DP_bb_softIR": r"$\mathcal{DP}^{BB,softIR}$"
+    }
+
+    for model, label in models.items():
+        g = table[
+            (table["model"] == model)
+            & (table["status"].isin(("OPTIMAL", "TIME_LIMIT")))
+        ].sort_values("parameter_value")
+
+        ax.plot(
+            g["parameter_value"],
+            g["IR_satisfied_count"],
+            color=_COLORS_Q2[model],
+            marker=_MARKERS_Q2[model],
+            label=label
+        )
+
+        # Mark solutions obtained at the time limit.
+        limited = g[g["status"] == "TIME_LIMIT"]
+
+        ax.plot(
+            limited["parameter_value"],
+            limited["IR_satisfied_count"],
+            marker=_MARKERS_Q2[model],
+            markerfacecolor="white",
+            markeredgecolor=_COLORS_Q2[model],
+            markersize=8,
+            linestyle="none"
+        )
+
+    ax.axvline(1, color="red", ls="--", lw=1,
+               label="Base case")
+
+    ax.axhline(16, color="grey", ls=":", lw=1)
+
+    ax.set(
+        xlabel="Feeder capacity scale $k$",
+        ylabel="Members satisfying IR",
+        ylim=(-0.5, 17)
+    )
+
+    ax.set_yticks(range(0, 17, 2))
+    ax.grid(alpha=0.25)
+    ax.legend()
+
+    fig.tight_layout()
+    fig.savefig(out / "Q2_IR_satisfaction.png", dpi=300)
+    fig.savefig(out / "Q2_IR_satisfaction.pdf")
+    plt.close(fig)
+
 def member_results(results: Results, d: InputData, price=None) -> Results:
     """One member's Results (same layout as Assignment 1), including all dual_* columns."""
     sch = results.meta["schedules"]

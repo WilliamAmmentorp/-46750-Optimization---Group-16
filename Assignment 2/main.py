@@ -147,6 +147,7 @@ def run_Q2_feeder_sensitivity(com, out: Path) -> None:
     table = sensitivity_rows_Q2(com, experiments, models=("DP", "DP_bb", "DP_bb_softIR"), out=out)
     table.to_csv(out / "Q2_feeder_sensitivity_results.csv", index=False)
     plot.plot_dp_sweep(table, experiments, out, "Q2_feeder_sensitivity")
+    plot.plot_IR_satisfaction(table, out)
     scales = table.loc[(table["model"] == "DP_bb") & (table["status"].isin(("OPTIMAL", "TIME_LIMIT"))), "parameter_value"].tolist()
     if scales:
         plot.plot_feeder_capacity_profiles(out, model="DP_bb", scales=scales)
