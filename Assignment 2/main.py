@@ -22,35 +22,36 @@ from src import plotting as plot
 from src.model import Results, Model, VARIANTS, load_scenarios, reference_costs_all, summarize
 
 from src.data_loader import load_community, list_communities
-from src.sensitivity import sensitivity_rows_Q1, contract_experiments_Q1, sensitivity_rows_Q2, contract_experiments_Q2
-
+from src.sensitivity import (sensitivity_rows_Q1, contract_experiments_Q1, sensitivity_rows_Q2, contract_experiments_Q2,
+                             sensitivity_rows_Q3, contract_experiments_Q3, reference_models_Q3)
+from src.q3_figures import plot_sdp_sweep
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
 
 def _plot_and_save_schedule(results, com, out: Path, model_type: str) -> None:
     # inputs of one member with PV (prices, tariffs, PV, reference load)
-    plot.plot_inputs(com.member("C1_PV"), out / "inputs.png")
+    plot.plot_inputs(com.member("C1_PV"), out / "inputs.pdf")
 
     # community level: what the DSO sees, and who shifts
-    plot.plot_import_vs_cap(results, out / "aggregate_import_vs_cap.png")
+    plot.plot_import_vs_cap(results, out / "aggregate_import_vs_cap.pdf")
     if model_type.startswith("DP"):
-        plot.plot_schedule(results, com.members[0], out / "aggregate_schedule.png",
+        plot.plot_schedule(results, com.members[0], out / "aggregate_schedule.pdf",
                    price_col="posted_price", price_label="DP: posted price x")
 
         # representative members: schedule and duals, as in Assignment 1
         for cid in ("C1", "C1_PVB", "C4", "C4_PVB"):
             d = com.member(cid)
             r = plot.member_results(results, d, price=results.meta["prices"][cid].to_numpy())
-            plot.plot_schedule(r, d, out / f"schedule_{cid}.png", price_col="posted_price", price_label="DP: posted price x")
-            plot.plot_duals(r, d, out / f"duals_{cid}.png")
+            plot.plot_schedule(r, d, out / f"schedule_{cid}.pdf", price_col="posted_price", price_label="DP: posted price x")
+            plot.plot_duals(r, d, out / f"duals_{cid}.pdf")
     else:
-        plot.plot_schedule(results, com.members[0], out / "aggregate_schedule.png")
+        plot.plot_schedule(results, com.members[0], out / "aggregate_schedule.pdf")
 
         # representative members: schedule and duals, as in Assignment 1
         for cid in ("C1", "C1_PVB", "C4", "C4_PVB"):
             d = com.member(cid)
             r = plot.member_results(results, d)
-            plot.plot_schedule(r, d, out / f"schedule_{cid}.png")
-            plot.plot_duals(r, d, out / f"duals_{cid}.png")
+            plot.plot_schedule(r, d, out / f"schedule_{cid}.pdf")
+            plot.plot_duals(r, d, out / f"duals_{cid}.pdf")
 
     plt.close("all")
 
@@ -75,6 +76,13 @@ def run_Q1_settlement(com, out: Path) -> None:
     plot.plot_settlement(members, hourly, summary, out / "Q1_settlement.png"); plt.close("all")
     print(members.round(2).to_string(), "\n"); print(by_type.round(2).to_string(index=False), "\n")
     print("\n".join(f"{k:<32}: {v}" for k, v in summary.items()))
+
+def run_Q1_validation(com, out: Path) -> None:
+    R  = Model(com, "R").build().solve()
+    CR = Model.from_variant(com, "C_R").build().solve()
+    print(f"R {R.objective:.6f} | C_R {CR.objective:.6f} | diff {abs(R.objective - CR.objective):.2e}")
+    for k in ("peak_import_kW", "exceedance_kWh", "hours_above_cap", "energy_shifted_kWh"):
+        print(f"{k:<20} R {R.meta['metrics'][k]:.4f}  C_R {CR.meta['metrics'][k]:.4f}")
 
 # QUESTION 2:
 
@@ -201,6 +209,21 @@ def _evaluate_SDP(model, com, out: Path, tag: str, results: Results) -> None:
     row["optimism_gap"] = row["oos_optimistic_cost_mean"] - row["is_cost_mean"]
     pd.DataFrame([row]).to_csv(out / f"{name}_{tag}_evaluation.csv", index=False)
     print(pd.Series(row).to_string())
+    
+def run_Q3_sensitivity(com, out: Path, args) -> None:
+    """Q3 sweeps: eps (CC), lambda (CVaR), gamma (TAIL) = required study; penalty, cap = optional contract studies.
+        python main.py --model Q3_sens                       # all (hours!)
+        python main.py --model Q3_sens --sens eps gamma      # a subset"""
+    experiments = contract_experiments_Q3(com)
+    table = sensitivity_rows_Q3(com, experiments, refs=reference_models_Q3(com), N=args.N, pool=args.pool,
+                                time_limit=args.tl, mip_gap=args.gap, only=args.sens,
+                                checkpoint=out / "Q3_sensitivity_partial.csv", verbose=args.verbose)
+    table.to_csv(out / "Q3_sensitivity_results.csv", index=False)
+    plot_sdp_sweep(table, experiments, out, "Q3_sensitivity"); plt.close("all")
+    cols = ["experiment", "parameter_value", "model", "status", "solve_s", "target_objective", "is_cost_mean",
+            "oos_optimistic_cost_mean", "oos_optimistic_cost_cvar90", "oos_optimistic_viol_freq",
+            "oos_optimistic_budget_deficit_cvar90", "vss_optimistic_DKK"]
+    print(table[[c for c in cols if c in table]].round(2).to_string(index=False))
 
 
 # BUILDING MODEL
@@ -224,7 +247,7 @@ def _build_and_run_model(com, out: Path, variant: str, args) -> Results:
     results.save(out, tag=tag)
     
     # Plot the results
-    if model.contract in ("R", "I", "C"):
+    if model.contract in ("R", "I", "C", "DP"):
         _plot_and_save_schedule(results, com, out, variant)
     elif model.contract == "SDP":
         plot.plot_import_vs_cap(results, out / f"aggregate_import_vs_cap_{tag}.png"); plt.close("all")
@@ -242,14 +265,24 @@ def main() -> None:
              "Q1_C": "C",
              "Q1_settle": run_Q1_settlement,
              "Q1_sens": run_Q1_sensitivity,
+             "Q1_validate": run_Q1_validation,
+            #  Question 2: DP models
              "Q2_DP": "DP",
              "Q2_DP_dis": "DP_dis",
              "Q2_DP_bb": "DP_bb",
              "Q2_DP_disbb": "DP_disbb",
              "Q2_sens": run_Q2_sensitivity,
              "Q2_member_comparison": "Q2_member_comparison",
-             "Q3_D": "SDP_D", "Q3_RN": "SDP_RN", "Q3_CVaR": "SDP_CVaR", "Q3_CC": "SDP_CC",
-             "Q3_CAPALL": "SDP_CAPALL", "Q3_TAIL": "SDP_TAIL", "Q3_IR": "SDP_IR", "Q3_IRall": "SDP_IRall",
+            #  Question 3: SDP models
+             "Q3_D": "SDP_D", 
+             "Q3_RN": "SDP_RN", 
+             "Q3_CVaR": "SDP_CVaR", 
+             "Q3_CC": "SDP_CC",
+             "Q3_CAPALL": "SDP_CAPALL", 
+             "Q3_TAIL": "SDP_TAIL", 
+             "Q3_IR": "SDP_IR", 
+             "Q3_IRall": "SDP_IRall",
+             "Q3_sens": run_Q3_sensitivity,
              }
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -269,6 +302,7 @@ def main() -> None:
     ap.add_argument("--gamma", type=float, default=5.0, help="Q3_TAIL: bound on CVaR of the budget deficit [DKK]")
     ap.add_argument("--phi_b", type=float, default=0.8, help="Q3_TAIL: CVaR level of the deficit")
     ap.add_argument("--no_eval", action="store_true", help="Q3: skip in-/out-of-sample evaluation")
+    ap.add_argument("--sens", nargs="*", default=None, choices=["eps", "lam", "gamma", "penalty", "cap"], help="Q3_sens: which sweeps to run (default: all)")
     ap.add_argument("--validate", action="store_true", help="Q3_D: also solve DP_bb and compare")
     ap.add_argument("--verbose", action="store_true", help="show Gurobi log")
     args = ap.parse_args()
@@ -283,10 +317,14 @@ def main() -> None:
             run_Q1_sensitivity(com, out)
         elif args.model == "Q1_settle":
             run_Q1_settlement(com, out)
+        elif args.model == "Q1_validate":
+            run_Q1_validation(com, out)
         elif args.model == "Q2_sens":
             run_Q2_sensitivity(com, out)
         elif args.model == "Q2_member_comparison":
             run_Q2_member_comparison(out)
+        elif args.model == "Q3_sens":
+            run_Q3_sensitivity(com, out, args)
         else:
             _build_and_run_model(com, out, MODEL[args.model], args)
         return

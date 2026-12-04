@@ -16,6 +16,19 @@ from .model import Results
 
 _COLORS = {"R": "grey", "I": "C1", "C": "C0"}
 
+# =========================
+# Plot styling parameters
+# =========================
+
+TITLE_SIZE = 20
+TITLE_WEIGHT = "bold"
+
+AXIS_LABEL_SIZE = 18
+TICK_LABEL_SIZE = 16
+
+LEGEND_SIZE = 12
+LEGEND_Y_OFFSET = -0.25
+
 def _finish(fig: plt.Figure, save_to: Path | str | None) -> plt.Figure:
     fig.tight_layout()
     if save_to is not None:
@@ -45,6 +58,7 @@ def plot_inputs(data: InputData, save_to: Path | str | None = None) -> plt.Figur
     ax2.legend(fontsize=8)
     fig.suptitle(f"Input data - {data.question}", fontsize=11)
     return _finish(fig, save_to)
+
 def plot_schedule(results: Results, data: InputData, save_to: Path | str | None = None,
                   price_col: str = "price", price_label: str = "energy price") -> plt.Figure:
     """Optimal schedule: load, PV used, import/export, with a price column on a second axis."""
@@ -64,15 +78,35 @@ def plot_schedule(results: Results, data: InputData, save_to: Path | str | None 
     if "reference_load" in hr:
         ax.step(h, hr["reference_load"], where="mid", color="C0", ls=":", label="reference load")
     ax.axhline(0, color="grey", lw=0.8)
-    ax.set(xlabel="hour", ylabel="kWh/h", title=f"Optimal schedule - {results.question} (cost {results.objective:.1f} DKK)")
+    ax.set(xlabel="hour", ylabel="kWh/h")
 
+    ax.set_title(
+        f"Optimal schedule - {results.question} (cost {results.objective:.1f} DKK)",
+        fontsize=TITLE_SIZE,
+        fontweight=TITLE_WEIGHT,
+    )
     ax2 = ax.twinx()
     ax2.step(h, hr[price_col], where="mid", color="C3", lw=1.2, label=price_label)
     ax2.set_ylabel("DKK/kWh", color="C3")
+    
+    ax.tick_params(axis="both", labelsize=TICK_LABEL_SIZE)
+    ax2.tick_params(axis="both", labelsize=TICK_LABEL_SIZE)
+
+    ax.xaxis.label.set_size(AXIS_LABEL_SIZE)
+    ax.yaxis.label.set_size(AXIS_LABEL_SIZE)
+    ax2.yaxis.label.set_size(AXIS_LABEL_SIZE)
 
     lines, labels = ax.get_legend_handles_labels()
     l2, lb2 = ax2.get_legend_handles_labels()
-    ax.legend(lines + l2, labels + lb2, fontsize=8, ncol=3, loc="upper center", bbox_to_anchor=(0.5, -0.18))
+    ax.legend(
+        lines + l2,
+        labels + lb2,
+        fontsize=LEGEND_SIZE,
+        ncol=3,
+        loc="upper center",
+        bbox_to_anchor=(0.5, LEGEND_Y_OFFSET),
+    )
+    fig.subplots_adjust(bottom=0.28)
     return _finish(fig, save_to)
 
 # def plot_price_deviation(results: Results, com, save_to: Path | str | None = None) -> plt.Figure:
@@ -143,7 +177,7 @@ def plot_sensitivity_results(
     figure, axes = plt.subplots(
         2,
         len(experiments),
-        figsize=(5 * len(experiments), 7),
+        figsize=(18, 10),
         squeeze=False,
         constrained_layout=True,
     )
@@ -158,13 +192,36 @@ def plot_sensitivity_results(
                 linestyle="--",
                 label="base",
             )
-            axes[row, column].set_xlabel(title)
-            axes[row, column].set_title(experiment)
-            axes[row, column].legend()
-        axes[0, column].set_ylabel("objective [DKK]")
-        axes[1, column].set_ylabel("import [kWh]")
 
-    figure.savefig(out / f"{filename_prefix}.png", dpi=150)
+            axes[row, column].set_title(
+                experiment,
+                fontsize=TITLE_SIZE,
+                fontweight=TITLE_WEIGHT,
+            )
+
+            axes[row, column].tick_params(
+                axis="both",
+                labelsize=TICK_LABEL_SIZE,
+            )
+
+            axes[row, column].set_xlabel(
+                title,
+                fontsize=AXIS_LABEL_SIZE,
+            )
+            axes[row, column].legend(
+                fontsize=20,   # hard-code temporarily
+                markerscale=2,
+            )
+        axes[0, column].set_ylabel(
+            "objective [DKK]",
+            fontsize=AXIS_LABEL_SIZE,
+        )
+        axes[1, column].set_ylabel(
+            "exceedance above cap [kWh]",
+            fontsize=AXIS_LABEL_SIZE,
+        )
+
+    figure.savefig(out / f"{filename_prefix}.pdf", dpi=150)
     plt.close(figure)
 
 _COLORS_Q2 = {"C": "k", "DP": "C0", "DP_dis": "C1", "DP_bb": "C2", "DP_disbb": "C3"}
@@ -203,7 +260,7 @@ def plot_dp_sweep(table, experiments: dict, out: Path, prefix: str) -> None:
             title="Budget imbalance (0 = balanced)",
         )
         axes[0, col].legend(fontsize=8)
-    fig.savefig(out / f"{prefix}.png", dpi=150)
+    fig.savefig(out / f"{prefix}.pdf", dpi=150)
     plt.close(fig)
 
 
@@ -393,15 +450,39 @@ def plot_import_vs_cap(results: Results, save_to: Path | str | None = None) -> p
     ax.step(h, hr["cap"], where="mid", color="C3", ls="--", label="cap")
     ax.bar(h, hr["excess"], bottom=hr["cap"], width=1.0,
            color="C3", alpha=0.3, label="exceedance")
-    ax.set(xlabel="hour", ylabel="kW",
-           title=f"{results.question}: import exceeds the cap in {n_exc} hours "
-                 f"({hr['excess'].sum():.1f} kWh, peak {hr['import'].max():.1f} kW)")
+    
+    # Modify the title and labels to include the number of hours exceeding the cap, total excess energy, and peak import
+    ax.set(
+        xlabel="hour",
+        ylabel="kW",
+    )
+
+    ax.set_title(
+        f"{results.question}: import exceeds the cap in {n_exc} hours "
+        f"({hr['excess'].sum():.1f} kWh, peak {hr['import'].max():.1f} kW)",
+        fontsize=TITLE_SIZE,
+        fontweight=TITLE_WEIGHT,
+    )
     ax2 = ax.twinx()
     ax2.step(h, hr["price"], where="mid", color="grey", lw=1, label="energy price")
     ax2.set_ylabel("DKK/kWh", color="grey")
     l1, b1 = ax.get_legend_handles_labels()
     l2, b2 = ax2.get_legend_handles_labels()
-    ax.legend(l1 + l2, b1 + b2, fontsize=8, ncol=4, loc="upper center", bbox_to_anchor=(0.5, -0.18))
+    ax.tick_params(axis="both", labelsize=TICK_LABEL_SIZE)
+    ax2.tick_params(axis="both", labelsize=TICK_LABEL_SIZE)
+
+    ax.xaxis.label.set_size(AXIS_LABEL_SIZE)
+    ax.yaxis.label.set_size(AXIS_LABEL_SIZE)
+    ax2.yaxis.label.set_size(AXIS_LABEL_SIZE)
+    
+    ax.legend(
+        l1 + l2,
+        b1 + b2,
+        fontsize=LEGEND_SIZE,
+        ncol=4,
+        loc="upper center",
+        bbox_to_anchor=(0.5, LEGEND_Y_OFFSET),
+    )
     return _finish(fig, save_to)
 
 
@@ -431,7 +512,7 @@ def plot_contract_sweep(table, experiments: dict, out: Path, prefix: str, first_
         for r in range(nrows):
             axes[r, col].axvline(base, color="red", ls="--", lw=1, label="base")
             axes[r, col].legend(fontsize=7)
-    fig.savefig(out / f"{prefix}.png", dpi=150)
+    fig.savefig(out / f"{prefix}.pdf", dpi=150)
     plt.close(fig)
 
 

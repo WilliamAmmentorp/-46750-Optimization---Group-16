@@ -1,7 +1,8 @@
 """Solve Q1 models over contract-term variations and tabulate community and DSO metrics."""
 from __future__ import annotations
 import pandas as pd
-from .model import Model, Results
+from pathlib import Path
+from .model import Model, Results, load_scenarios, reference_costs_all, summarize
 from .variations import with_discount, with_penalty, with_cap_scale
 
 def _row(experiment: str, value: float, model: str, com, res: Results) -> dict:
@@ -111,4 +112,99 @@ def sensitivity_rows_Q2(com, experiments: dict, models=("DP", "DP_dis", "DP_bb",
     cost = t.pivot_table(index=key, columns="model", values="total_cost_DKK")
     idx = pd.MultiIndex.from_frame(t[key])
     t["loss_vs_C_DKK"] = t["total_cost_DKK"] - cost["C"].reindex(idx).to_numpy()      # efficiency cost of DP and its requirements
+    return t
+
+# ======================================================================================================
+# QUESTION 3: sensitivity of the stochastic models to the parameter that tunes protection / risk hedging
+# ======================================================================================================
+SDP_LABEL = {"SDP_D": "D", "SDP_RN": "RN", "SDP_CVaR": "CVaR", "SDP_CC": "CC", "SDP_TAIL": "TAIL", "SDP_IR": "IR"}
+_CONTRACT_EXPERIMENTS_Q3 = {"penalty", "cap"}      # these carry D, RN and CC at every value; the others repeat D and RN
+
+def _trio(cv) -> list:
+    """Models compared at one value of a contract term: baseline D, risk-neutral RN, chance constraint CC(0.2)."""
+    return [("SDP_D", cv, {}), ("SDP_RN", cv, {}), ("SDP_CC", cv, dict(eps=0.2))]
+
+def contract_experiments_Q3(com) -> dict:
+    """experiments = {name: (label, base_value, {value: [(variant, community, opts), ...]})}.
+    First three = REQUIRED study. 'penalty' and 'cap' = optional contract-term studies.
+    With N=5 scenarios, eps can only take multiples of 0.2."""
+    c = com.contract
+    return {
+        "eps":   ("Allowed violation probability eps (CC)", 0.2,
+                  {e: [("SDP_CC", com, dict(eps=e))] for e in [0.0, 0.2, 0.4, 0.6]}),
+        "lam":   ("CVaR weight lambda (CVaR)", 0.5,
+                  {l: [("SDP_CVaR", com, dict(lam=l))] for l in [0.25, 0.5, 0.75]}),
+        "gamma": ("Deficit CVaR bound gamma [DKK] (TAIL)", 5.0,
+                  {g: [("SDP_TAIL", com, dict(gamma=g))] for g in [2.0, 5.0, 10.0, 20.0, 50.0]}),
+        "penalty": ("Penalty alpha [DKK/kWh]", c.penalty_DKK_per_kWh,
+                    {a: _trio(with_penalty(com, a)) for a in [0.0, 2.5, 5.0, 10.0, 20.0]}),
+        "cap":   ("Cap scale", 1.0,
+                  {k: _trio(with_cap_scale(com, k)) for k in [0.8, 1.0, 1.2]}),
+    }
+
+def reference_models_Q3(com) -> list:
+    """Solved ONCE and repeated at every value of a sweep (like R in Q1): deterministic baseline and risk-neutral."""
+    return [("SDP_D", com, {}), ("SDP_RN", com, {})]
+
+def _solve_eval_Q3(variant, cv, opts, *, N, pool, tl, gap, oos, ref_oos, ties, verbose) -> dict:
+    """Solve one SDP model, then evaluate its prices in-sample and on the out-of-sample set (LPs only)."""
+    label = SDP_LABEL[variant]
+    try:
+        model = Model.from_variant(cv, variant, verbose=verbose, N=N, pool=pool, time_limit=tl, mip_gap=gap, **opts)
+        res = model.build().solve()
+    except RuntimeError as e:                              # no incumbent within the time limit: record it, keep going
+        print("   no solution:", e)
+        return dict(model=label, status="NO SOLUTION")
+    row = dict(model=label, status=res.status, N=len(model.scenarios), **res.meta["metrics"])
+    di, ei = model.evaluate(model.scenarios)
+    row.update({f"is_{k}": v for k, v in summarize(di, ei).items()})
+    for tie in ties:
+        do, eo = model.evaluate(oos, ref=ref_oos, tie=tie)
+        row.update({f"oos_{tie}_{k}": v for k, v in summarize(do, eo).items()})
+    row["optimism_gap"] = row["oos_optimistic_cost_mean"] - row["is_cost_mean"]
+    model.m.dispose()
+    return row
+
+def sensitivity_rows_Q3(com, experiments: dict, refs=None, N=5, pool=1, time_limit=600, mip_gap=0.03,
+                        ties=("optimistic",), only=None, checkpoint=None, verbose=False) -> pd.DataFrame:
+    """Solve the SDP models over every experiment and tabulate in-/out-of-sample metrics.
+    Same in-sample scenarios and same 100 out-of-sample scenarios for every model.
+    `only` = list of experiment names; `checkpoint` = csv rewritten after every solve (runs are long)."""
+    oos = load_scenarios("oos")
+    ref_oos = reference_costs_all(com, oos)            # no-contract costs do not depend on contract terms: once
+    kw = dict(N=N, pool=pool, tl=time_limit, gap=mip_gap, oos=oos, ref_oos=ref_oos, ties=ties, verbose=verbose)
+
+    refs = reference_models_Q3(com) if refs is None else refs
+    ref_rows = []
+    if any(n not in _CONTRACT_EXPERIMENTS_Q3 for n in (only or experiments)):
+        for variant, cv, opts in refs:
+            print(f"[reference] solving {variant} ...")
+            ref_rows.append(_solve_eval_Q3(variant, cv, opts, **kw))
+
+    rows = []
+    def _save():
+        if checkpoint is not None:
+            pd.DataFrame(rows).to_csv(checkpoint, index=False)
+
+    for name, (_, _, cases) in experiments.items():
+        if only and name not in only:
+            continue
+        for value, models in cases.items():
+            if name not in _CONTRACT_EXPERIMENTS_Q3:
+                rows += [{"experiment": name, "parameter_value": value, **r} for r in ref_rows]
+            for variant, cv, opts in models:
+                print(f"[{name} = {value}] solving {variant} ...")
+                rows.append({"experiment": name, "parameter_value": value, **_solve_eval_Q3(variant, cv, opts, **kw)})
+                _save()
+    t = pd.DataFrame(rows)
+
+    key = ["experiment", "parameter_value"]
+    idx = pd.MultiIndex.from_frame(t[key])
+    for tie in ties:
+        col = f"oos_{tie}_cost_mean"
+        cost = t.pivot_table(index=key, columns="model", values=col)
+        if "D" in cost:
+            t[f"vss_{tie}_DKK"] = cost["D"].reindex(idx).to_numpy() - t[col]                      # >0: beats baseline D
+        if "RN" in cost:
+            t[f"cost_of_protection_{tie}_DKK"] = t[col] - cost["RN"].reindex(idx).to_numpy()      # >0: dearer than RN
     return t

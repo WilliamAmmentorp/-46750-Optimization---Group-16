@@ -348,7 +348,8 @@ def expected_scenario(com):
 # name -> (contract, switches). One place that defines every model of the assignment.
 VARIANTS = {
     # Question 1
-    "R": ("R", {}), "I": ("I", {}), "C": ("C", {}),
+    "R": ("R", {}), "I": ("I", {}), "C": ("C", {}), 
+    "C_R": ("C", dict(beta=0.0, alpha=0.0, own_flows=True)),
     # Question 2
     "DP":       ("DP", {}),
     "DP_dis":   ("DP", dict(price_per_member=True)),
@@ -372,6 +373,7 @@ class Model():
 
     def __init__(self, com, contract="R", verbose=False, compl="bigM", price_bound=None, 
                  price_per_member=False, bb="none",
+                 beta=None, alpha=None, cap_scale=1.0, own_flows=False, # Model C
                  scenarios=None, deterministic=False, N=5, pool=1,
                  objective="expected",      # 'expected' | 'cvar'
                  cap_mode="penalty",        # 'penalty' | 'chance' | 'all'
@@ -394,6 +396,8 @@ class Model():
         self.manager = None      # manager's costs at the connection point (C only)
         self.price_per_member = price_per_member
         self.bb = bb
+        # Contract C attributes
+        self.beta, self.alpha, self.cap_scale, self.own_flows = beta, alpha, cap_scale, own_flows
         # SDP attributes
         self.scenarios, self.deterministic, self.N, self.pool = scenarios, deterministic, N, pool
         self.objective, self.cap_mode, self.budget_mode, self.ir_mode = objective, cap_mode, budget_mode, ir_mode
@@ -450,15 +454,15 @@ class Model():
         """
         com, c = self.com, self.com.contract
         d0, T = com.members[0], range(com.members[0].n_hours)
-        beta = c.tariff_discount_ratio
-        alpha = c.penalty_DKK_per_kWh
+        beta  = c.tariff_discount_ratio if self.beta  is None else self.beta
+        alpha = c.penalty_DKK_per_kWh   if self.alpha is None else self.alpha
         discount = 1.0 - beta
-        cap = np.asarray(c.capacity_limit_kW)
+        cap = self.cap_scale * np.asarray(c.capacity_limit_kW)
         m = self.m = gp.Model("Q1_C")
         m.Params.OutputFlag = 1 if self.verbose else 0
 
         for member in com.members:                                       # members: no grid cost, no own cap
-            self.members[member.consumer_id] = MemberModel(member, model=m, grid=False).build()
+            self.members[member.consumer_id] = MemberModel(member, model=m, beta=beta, grid=self.own_flows).build()
 
         P_imp = m.addVars(T, lb=0, name="P_imp")                    # metered import / export / excess
         P_exp = m.addVars(T, lb=0, name="P_exp")
@@ -468,18 +472,21 @@ class Model():
         # hourly balance behind the meter: sum_i q_i,t = P_imp,t - P_exp,t   (its dual is the internal price)
         self.balance = m.addConstrs(
             (gp.quicksum(mm.var["import"][t] - mm.var["export"][t] for mm in self.members.values())
-             == P_imp[t] - P_exp[t] for t in T), name="community_balance")
-        m.addConstrs((P_exc[t] >= P_imp[t] - cap[t] for t in T), name="P_exc_def")
-
-        grid = gp.quicksum((d0.energy_price[t] + discount * d0.import_tariff) * P_imp[t]
-                           - (d0.energy_price[t] - discount * d0.export_tariff) * P_exp[t] for t in T)
+            == P_imp[t] - P_exp[t] for t in T), name="community_balance")
+        if self.own_flows:
+            m.addConstrs((P_exc[t] >= P_imp[t] - cap[t] for t in T), name="P_exc_def")
+            grid = gp.LinExpr()
+        else:
+            grid = gp.quicksum((d0.energy_price[t] + discount * d0.import_tariff) * P_imp[t]
+                            - (d0.energy_price[t] - discount * d0.export_tariff) * P_exp[t] for t in T)
+        
         penalty = alpha * gp.quicksum(P_exc[t] for t in T)
         self.manager_expr = dict(
             grid=grid,
             penalty=penalty,
         )
-        m.setObjective(gp.quicksum(mm.pv_cost + mm.disutility for mm in self.members.values())
-                       + grid + penalty, GRB.MINIMIZE)
+        m.setObjective(gp.quicksum(mm.pv_cost + mm.disutility + mm.grid_cost for mm in self.members.values())
+                    + grid + penalty, GRB.MINIMIZE)
 
     def _build_DP(self):
         """Build the single-level MILP for the dynamic-pricing bilevel model.
