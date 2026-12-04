@@ -5,6 +5,7 @@ script (``python main.py``) and in a notebook (``plot_schedule(results, data);``
 """
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -204,6 +205,164 @@ def plot_dp_sweep(table, experiments: dict, out: Path, prefix: str) -> None:
         axes[0, col].legend(fontsize=8)
     fig.savefig(out / f"{prefix}.png", dpi=150)
     plt.close(fig)
+
+
+def plot_member_gain_comparison(
+    reference: pd.DataFrame,
+    model_a: pd.DataFrame,
+    model_b: pd.DataFrame,
+    model_a_label: str,
+    model_b_label: str,
+    title: str,
+    save_to: Path | str | None = None,
+) -> plt.Figure:
+    """Compare two models' per-member settled-cost gains relative to model R."""
+    frames = (reference, model_a, model_b)
+    if any(not frame.index.is_unique for frame in frames):
+        raise ValueError("Member result indexes must be unique.")
+    member_ids = reference.index
+    if any(set(frame.index) != set(member_ids) for frame in frames[1:]):
+        raise ValueError("All model results must contain the same members.")
+    if "total" not in reference or any("settled_total" not in frame for frame in frames[1:]):
+        raise ValueError("Reference results need 'total'; DP results need 'settled_total'.")
+    if "archetype" not in reference or "slope" not in reference:
+        raise ValueError("Reference results need 'archetype' and 'slope' columns.")
+
+    asset_order = {"": 0, "BAT": 1, "PV": 2, "PV+BAT": 3}
+
+    def sort_key(member_id: object) -> tuple[int, float, str]:
+        archetype = str(reference.at[member_id, "archetype"])
+        assets = archetype.split("+", 1)[1] if "+" in archetype else ""
+        if assets not in asset_order:
+            raise ValueError(f"Unknown member asset class in {archetype!r}.")
+        return asset_order[assets], -float(reference.at[member_id, "slope"]), str(member_id)
+
+    ordered_members = sorted(member_ids, key=sort_key)
+    gains_a = (
+        reference.loc[ordered_members, "total"].astype(float)
+        - model_a.reindex(ordered_members)["settled_total"].astype(float)
+    )
+    gains_b = (
+        reference.loc[ordered_members, "total"].astype(float)
+        - model_b.reindex(ordered_members)["settled_total"].astype(float)
+    )
+    positions = range(len(ordered_members))
+    fig, ax = plt.subplots(figsize=(10, 7.2))
+    for y, gain_a, gain_b in zip(positions, gains_a, gains_b):
+        ax.hlines(y, min(gain_a, gain_b), max(gain_a, gain_b), color="#aebbc2", lw=1.5, zorder=1)
+    ax.scatter(
+        gains_a, positions, s=42, marker="o", facecolors="white",
+        edgecolors="#71818b", linewidths=1.3, label=model_a_label, zorder=3,
+    )
+    ax.scatter(
+        gains_b, positions, s=42, marker="o", color="#087f7b",
+        label=model_b_label, zorder=4,
+    )
+    ax.axvline(0, color="#263238", lw=1.2, zorder=2)
+    ax.set_yticks(list(positions))
+    ax.set_yticklabels(ordered_members)
+    ax.invert_yaxis()
+    ax.set_xlabel("Daily gain relative to no contract, R (DKK/day)")
+    ax.set_title(title)
+    ax.set_axisbelow(True)
+    ax.grid(axis="x", color="#dce3e7", linewidth=0.8)
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, 1.08), ncol=2, frameon=False)
+    ax.margins(x=0.08)
+    return _finish(fig, save_to)
+
+
+def plot_community_cost_comparison(
+    community_costs: dict[str, float],
+    consumer_costs: dict[str, float],
+    save_to: Path | str | None = None,
+) -> plt.Figure:
+    """Compare community objectives and summed consumer costs across models."""
+    models = ("R", "I", "C", "DP", "DP_dis", "DP_bb", "DP_disbb")
+    for label, costs in (("community", community_costs), ("consumer", consumer_costs)):
+        missing = [model for model in models if model not in costs]
+        if missing:
+            raise ValueError(f"Missing {label} costs for models: {', '.join(missing)}")
+        if any(not math.isfinite(float(costs[model])) for model in models):
+            raise ValueError(f"{label.capitalize()} costs must be finite numbers.")
+    community_values = {model: float(community_costs[model]) for model in models}
+    consumer_values = {model: float(consumer_costs[model]) for model in models}
+
+    labels = (
+        "R\nno contract",
+        "I\nindividual",
+        "C\ndirect",
+        "DP\ncap only",
+        "DP-dis\ncap only",
+        "DP-bb\nbudget balance",
+        "DP-disbb\nbudget balance",
+    )
+    positions = list(range(len(models)))
+    all_values = [*community_values.values(), *consumer_values.values()]
+    central_cost = community_values["C"]
+    spread = max(all_values) - min(all_values)
+    lower = min(all_values) - max(15.0, spread * 0.08)
+    upper = max(all_values) + max(20.0, spread * 0.12)
+    width = 0.36
+
+    fig, ax = plt.subplots(figsize=(12, 6))
+    ax.axvspan(-0.5, 2.5, color="#edf3fb", zorder=0)
+    ax.axvspan(2.5, 6.5, color="#f5edf8", zorder=0)
+    community_bars = ax.bar(
+        [position - width / 2 for position in positions],
+        [community_values[model] - lower for model in models],
+        bottom=lower,
+        width=width,
+        color="#326f91",
+        edgecolor="#404040",
+        linewidth=0.6,
+        label="Community objective",
+        zorder=2,
+    )
+    consumer_bars = ax.bar(
+        [position + width / 2 for position in positions],
+        [consumer_values[model] - lower for model in models],
+        bottom=lower,
+        width=width,
+        color="#0b827b",
+        edgecolor="#404040",
+        linewidth=0.6,
+        label="Sum of consumer settled costs",
+        zorder=2,
+    )
+    ax.axhline(
+        central_cost, color="#37474f", linestyle=":", linewidth=1.2,
+        label="C community-objective benchmark",
+    )
+    for bars, values in ((community_bars, community_values), (consumer_bars, consumer_values)):
+        for model, bar in zip(models, bars):
+            value = values[model]
+            text = f"{value:.2f}"
+            budget = consumer_values[model] - community_values[model]
+            if bars is consumer_bars and abs(budget) >= 0.005:
+                text += f"\n({budget:+.2f} manager budget)"
+            ax.annotate(
+                text,
+                (bar.get_x() + bar.get_width() / 2, value),
+                xytext=(0, 4),
+                textcoords="offset points",
+                ha="center",
+                va="bottom",
+                fontsize=7,
+            )
+    ax.text(1, 0.98, "Question 1 benchmarks", transform=ax.get_xaxis_transform(),
+            ha="center", va="top", fontsize=9, color="#56697a")
+    ax.text(4.5, 0.98, "Question 2: dynamic pricing", transform=ax.get_xaxis_transform(),
+            ha="center", va="top", fontsize=9, color="#71577a")
+    ax.set_xticks(positions)
+    ax.set_xticklabels(labels)
+    ax.set_ylabel("Cost [DKK/day] (truncated axis)")
+    ax.set_title("Community objective and summed consumer costs")
+    ax.set_ylim(lower, upper)
+    ax.set_axisbelow(True)
+    ax.grid(axis="y", color="#dce3e7", linewidth=0.8)
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, 1.12), ncol=3, frameon=False, fontsize=8)
+    return _finish(fig, save_to)
+
 
 def member_results(results: Results, d: InputData, price=None) -> Results:
     """One member's Results (same layout as Assignment 1), including all dual_* columns."""

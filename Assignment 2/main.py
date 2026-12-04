@@ -86,6 +86,103 @@ def run_Q2_sensitivity(com, out: Path,) -> None:
     table.to_csv(out / "Q2_sensitivity_results.csv", index=False)
     plot.plot_dp_sweep(table, experiments, out, "Q2_sensitivity")
     print(table.round(2).to_string(index=False))
+
+def run_Q2_member_comparison(out: Path) -> None:
+    """Plot individual gains and community costs across Q1 and Q2 models."""
+    model_files = {
+        "R": RESULTS_DIR / "Q1_R" / "Q1_R_members.csv",
+        "I": RESULTS_DIR / "Q1_I" / "Q1_I_members.csv",
+        "C": RESULTS_DIR / "Q1_C" / "Q1_C_members.csv",
+        "DP": RESULTS_DIR / "Q2_DP" / "Q2_DP_members.csv",
+        "DP_dis": RESULTS_DIR / "Q2_DP_dis" / "Q2_DP_dis_members.csv",
+        "DP_bb": RESULTS_DIR / "Q2_DP_bb" / "Q2_DP_bb_members.csv",
+        "DP_disbb": RESULTS_DIR / "Q2_DP_disbb" / "Q2_DP_disbb_members.csv",
+    }
+    summary_files = {
+        "R": RESULTS_DIR / "Q1_R" / "Q1_R_summary.txt",
+        "I": RESULTS_DIR / "Q1_I" / "Q1_I_summary.txt",
+        "C": RESULTS_DIR / "Q1_C" / "Q1_C_summary.txt",
+        "DP": RESULTS_DIR / "Q2_DP" / "Q2_DP_summary.txt",
+        "DP_dis": RESULTS_DIR / "Q2_DP_dis" / "Q2_DP_dis_summary.txt",
+        "DP_bb": RESULTS_DIR / "Q2_DP_bb" / "Q2_DP_bb_summary.txt",
+        "DP_disbb": RESULTS_DIR / "Q2_DP_disbb" / "Q2_DP_disbb_summary.txt",
+    }
+    settlement_files = (
+        RESULTS_DIR / "Q1_C" / "Q1_C_hourly.csv",
+        RESULTS_DIR / "Q1_C" / "Q1_C_schedules.csv",
+    )
+    required_files = [*model_files.values(), *summary_files.values(), *settlement_files]
+    missing = [str(path) for path in required_files if not path.is_file()]
+    if missing:
+        raise FileNotFoundError(
+            "Run Q1_R, Q1_I, Q1_C, and all four Q2 DP variants before plotting comparisons. "
+            f"Missing files: {', '.join(missing)}"
+        )
+
+    members = {
+        name: pd.read_csv(path, index_col=0)
+        for name, path in model_files.items()
+    }
+
+    def read_total_cost(path: Path) -> float:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            key, separator, value = line.partition(":")
+            if separator and key.strip() == "total_cost_DKK":
+                return float(value.strip().split()[0])
+        raise ValueError(f"No total_cost_DKK entry found in {path}.")
+
+    fig = plot.plot_member_gain_comparison(
+        members["R"],
+        members["DP"],
+        members["DP_bb"],
+        "Cap-only DP",
+        "DP with budget balance",
+        "Individual gains under uniform pricing",
+        out / "Q2_DP_vs_DP_bb_member_gains.png",
+    )
+    plt.close(fig)
+    fig = plot.plot_member_gain_comparison(
+        members["R"],
+        members["DP_dis"],
+        members["DP_disbb"],
+        "Cap-only discriminatory DP",
+        "Discriminatory DP with budget balance",
+        "Individual gains under discriminatory pricing",
+        out / "Q2_DP_dis_vs_DP_disbb_member_gains.png",
+    )
+    plt.close(fig)
+    costs = {
+        name: read_total_cost(path)
+        for name, path in summary_files.items()
+    }
+    c_hourly = pd.read_csv(settlement_files[0])
+    c_schedules = pd.read_csv(settlement_files[1])
+    c_prices = -c_hourly.set_index("hour")["internal_price_dual"]
+    c_schedules["settlement_payment"] = (
+        c_schedules["hour"].map(c_prices)
+        * (c_schedules["import"] - c_schedules["export"])
+    )
+    c_payments = c_schedules.groupby("member")["settlement_payment"].sum()
+    c_consumer_costs = (
+        members["C"]["pv"]
+        + members["C"]["disutility"]
+        + c_payments.reindex(members["C"].index)
+    )
+    consumer_costs = {
+        "R": float(members["R"]["total"].sum()),
+        "I": float(members["I"]["total"].sum()),
+        "C": float(c_consumer_costs.sum()),
+        **{
+            name: float(members[name]["settled_total"].sum())
+            for name in ("DP", "DP_dis", "DP_bb", "DP_disbb")
+        },
+    }
+    fig = plot.plot_community_cost_comparison(
+        costs,
+        consumer_costs,
+        out / "Q2_community_cost_comparison.png",
+    )
+    plt.close(fig)
     
 # QUESTION 3:
 
@@ -150,6 +247,7 @@ def main() -> None:
              "Q2_DP_bb": "DP_bb",
              "Q2_DP_disbb": "DP_disbb",
              "Q2_sens": run_Q2_sensitivity,
+             "Q2_member_comparison": "Q2_member_comparison",
              "Q3_D": "SDP_D", "Q3_RN": "SDP_RN", "Q3_CVaR": "SDP_CVaR", "Q3_CC": "SDP_CC",
              "Q3_CAPALL": "SDP_CAPALL", "Q3_TAIL": "SDP_TAIL", "Q3_IR": "SDP_IR", "Q3_IRall": "SDP_IRall",
              }
@@ -187,6 +285,8 @@ def main() -> None:
             run_Q1_settlement(com, out)
         elif args.model == "Q2_sens":
             run_Q2_sensitivity(com, out)
+        elif args.model == "Q2_member_comparison":
+            run_Q2_member_comparison(out)
         else:
             _build_and_run_model(com, out, MODEL[args.model], args)
         return
