@@ -22,8 +22,9 @@ from src import plotting as plot
 from src.model import Results, Model, VARIANTS, load_scenarios, reference_costs_all, summarize
 
 from src.data_loader import load_community, list_communities
-from src.sensitivity import sensitivity_rows_Q1, contract_experiments_Q1, sensitivity_rows_Q2, contract_experiments_Q2
-
+from src.sensitivity import (sensitivity_rows_Q1, contract_experiments_Q1, sensitivity_rows_Q2, contract_experiments_Q2,
+                             sensitivity_rows_Q3, contract_experiments_Q3, reference_models_Q3)
+from src.q3_figures import plot_sdp_sweep
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
 
 def _plot_and_save_schedule(results, com, out: Path, model_type: str) -> None:
@@ -104,6 +105,21 @@ def _evaluate_SDP(model, com, out: Path, tag: str, results: Results) -> None:
     row["optimism_gap"] = row["oos_optimistic_cost_mean"] - row["is_cost_mean"]
     pd.DataFrame([row]).to_csv(out / f"{name}_{tag}_evaluation.csv", index=False)
     print(pd.Series(row).to_string())
+    
+def run_Q3_sensitivity(com, out: Path, args) -> None:
+    """Q3 sweeps: eps (CC), lambda (CVaR), gamma (TAIL) = required study; penalty, cap = optional contract studies.
+        python main.py --model Q3_sens                       # all (hours!)
+        python main.py --model Q3_sens --sens eps gamma      # a subset"""
+    experiments = contract_experiments_Q3(com)
+    table = sensitivity_rows_Q3(com, experiments, refs=reference_models_Q3(com), N=args.N, pool=args.pool,
+                                time_limit=args.tl, mip_gap=args.gap, only=args.sens,
+                                checkpoint=out / "Q3_sensitivity_partial.csv", verbose=args.verbose)
+    table.to_csv(out / "Q3_sensitivity_results.csv", index=False)
+    plot_sdp_sweep(table, experiments, out, "Q3_sensitivity"); plt.close("all")
+    cols = ["experiment", "parameter_value", "model", "status", "solve_s", "target_objective", "is_cost_mean",
+            "oos_optimistic_cost_mean", "oos_optimistic_cost_cvar90", "oos_optimistic_viol_freq",
+            "oos_optimistic_budget_deficit_cvar90", "vss_optimistic_DKK"]
+    print(table[[c for c in cols if c in table]].round(2).to_string(index=False))
 
 
 # BUILDING MODEL
@@ -145,13 +161,22 @@ def main() -> None:
              "Q1_C": "C",
              "Q1_settle": run_Q1_settlement,
              "Q1_sens": run_Q1_sensitivity,
+            #  Question 2: DP models
              "Q2_DP": "DP",
              "Q2_DP_dis": "DP_dis",
              "Q2_DP_bb": "DP_bb",
              "Q2_DP_disbb": "DP_disbb",
              "Q2_sens": run_Q2_sensitivity,
-             "Q3_D": "SDP_D", "Q3_RN": "SDP_RN", "Q3_CVaR": "SDP_CVaR", "Q3_CC": "SDP_CC",
-             "Q3_CAPALL": "SDP_CAPALL", "Q3_TAIL": "SDP_TAIL", "Q3_IR": "SDP_IR", "Q3_IRall": "SDP_IRall",
+            #  Question 3: SDP models
+             "Q3_D": "SDP_D", 
+             "Q3_RN": "SDP_RN", 
+             "Q3_CVaR": "SDP_CVaR", 
+             "Q3_CC": "SDP_CC",
+             "Q3_CAPALL": "SDP_CAPALL", 
+             "Q3_TAIL": "SDP_TAIL", 
+             "Q3_IR": "SDP_IR", 
+             "Q3_IRall": "SDP_IRall",
+             "Q3_sens": run_Q3_sensitivity,
              }
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -171,6 +196,7 @@ def main() -> None:
     ap.add_argument("--gamma", type=float, default=5.0, help="Q3_TAIL: bound on CVaR of the budget deficit [DKK]")
     ap.add_argument("--phi_b", type=float, default=0.8, help="Q3_TAIL: CVaR level of the deficit")
     ap.add_argument("--no_eval", action="store_true", help="Q3: skip in-/out-of-sample evaluation")
+    ap.add_argument("--sens", nargs="*", default=None, choices=["eps", "lam", "gamma", "penalty", "cap"], help="Q3_sens: which sweeps to run (default: all)")
     ap.add_argument("--validate", action="store_true", help="Q3_D: also solve DP_bb and compare")
     ap.add_argument("--verbose", action="store_true", help="show Gurobi log")
     args = ap.parse_args()
@@ -187,6 +213,8 @@ def main() -> None:
             run_Q1_settlement(com, out)
         elif args.model == "Q2_sens":
             run_Q2_sensitivity(com, out)
+        elif args.model == "Q3_sens":
+            run_Q3_sensitivity(com, out, args)
         else:
             _build_and_run_model(com, out, MODEL[args.model], args)
         return
