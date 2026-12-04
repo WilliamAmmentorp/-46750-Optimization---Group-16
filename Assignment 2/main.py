@@ -36,13 +36,60 @@ def _plot_and_save_schedule(results, com, out: Path, model_type: str) -> None:
     if model_type.startswith("DP"):
         plot.plot_schedule(results, com.members[0], out / "aggregate_schedule.pdf",
                    price_col="posted_price", price_label="DP: posted price x")
+        prices = results.meta["prices"]
+        is_discriminatory = model_type in ("DP_dis", "DP_disbb")
 
-        # representative members: schedule and duals, as in Assignment 1
-        for cid in ("C1", "C1_PVB", "C4", "C4_PVB"):
+        # Aggregate schedule
+        plot.plot_schedule(
+            results, com.members[0],
+            out / "aggregate_schedule.png",
+            price_col="posted_price",
+            price_label="Mean posted price" if is_discriminatory
+                        else "Common posted price"
+        )
+
+        # Plot all 16 members for discriminatory pricing
+        representatives = ("C1", "C1_PVB", "C4", "C4_PVB")
+        member_ids = com.member_ids if is_discriminatory else representatives
+
+        for cid in member_ids:
             d = com.member(cid)
             r = plot.member_results(results, d, price=results.meta["prices"][cid].to_numpy())
             plot.plot_schedule(r, d, out / f"schedule_{cid}.pdf", price_col="posted_price", price_label="DP: posted price x")
             plot.plot_duals(r, d, out / f"duals_{cid}.pdf")
+        
+            if cid in representatives:
+                plot.plot_duals(
+                    r, d, out / f"duals_{cid}.png"
+                )
+
+        if is_discriminatory:
+            # Plot all 16 price profiles
+            plot.plot_all_member_prices(
+                prices,
+                out / "all_member_price_profiles.png"
+            )
+
+            # Heatmap of differences between member prices
+            plot.plot_price_discrimination(
+                prices,
+                out / "price_discrimination.png"
+            )
+
+            # CSV with individual prices, mean and spread
+            detailed_prices = prices.copy()
+            detailed_prices.insert(
+                0, "hourly_mean_price",
+                prices.mean(axis=1)
+            )
+            detailed_prices["hourly_price_spread"] = (
+                prices.max(axis=1) - prices.min(axis=1)
+            )
+
+            detailed_prices.to_csv(
+                out / f"{results.question}_price_discrimination.csv",
+                index_label="hour"
+            )
     else:
         plot.plot_schedule(results, com.members[0], out / "aggregate_schedule.pdf")
 
@@ -259,6 +306,34 @@ def _build_and_run_model(com, out: Path, variant: str, args) -> Results:
 
     return results
 
+# def _build_and_run_model(com, out: Path, model_type: str, run_name: str) -> Results:
+#     if model_type == "DP_dis":
+#         print("Running DP with price per member")
+#         model = Model(com, "DP", price_per_member=True, run_name=run_name)
+#     elif model_type == "DP_bb":
+#         print("Running DP with budget balance")
+#         model = Model(com, "DP", bb="eq", run_name=run_name)
+#     elif model_type == "DP_disbb":
+#         print("Running DP with price per member and budget balance")
+#         model = Model(com, "DP", price_per_member=True, bb="eq", run_name=run_name)
+#     elif model_type == "DP_bb_softIR":
+#         print("Running DP with budget balance and relaxed IR")
+#         model = Model(
+#             com, "DP", bb="eq",
+#             ir_mode="soft", compl="bigM", run_name=run_name
+#         )
+#     elif model_type == "DP_disbb_softIR":
+#         print("Running discriminatory DP with budget balance and relaxed IR")
+#         model = Model(
+#             com, "DP", price_per_member=True,
+#             bb="eq", ir_mode="soft", compl="bigM", run_name=run_name
+#         )
+#     else:
+#         model = Model(com, model_type, run_name=run_name)
+#     model.build()
+#     if model_type in ("DP_bb", "DP_disbb", "DP_bb_softIR", "DP_disbb_softIR"):
+
+
 def main() -> None:
     MODEL = {"Q1_R": "R", 
              "Q1_I": "I", 
@@ -283,6 +358,9 @@ def main() -> None:
              "Q3_IR": "SDP_IR", 
              "Q3_IRall": "SDP_IRall",
              "Q3_sens": run_Q3_sensitivity,
+             "Q2_DP_bb_softIR": "DP_bb_softIR",
+             "Q2_DP_disbb_softIR": "DP_disbb_softIR",
+             "Q2_feeder_sens": "run_Q2_feeder_sensitivity"
              }
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -325,6 +403,8 @@ def main() -> None:
             run_Q2_member_comparison(out)
         elif args.model == "Q3_sens":
             run_Q3_sensitivity(com, out, args)
+        elif args.model == "Q2_feeder_sens":
+            run_Q2_feeder_sensitivity(com, out)
         else:
             _build_and_run_model(com, out, MODEL[args.model], args)
         return
