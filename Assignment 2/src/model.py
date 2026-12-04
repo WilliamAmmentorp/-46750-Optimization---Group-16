@@ -473,13 +473,14 @@ class Model():
         self.balance = m.addConstrs(
             (gp.quicksum(mm.var["import"][t] - mm.var["export"][t] for mm in self.members.values())
             == P_imp[t] - P_exp[t] for t in T), name="community_balance")
+        
+        m.addConstrs((P_exc[t] >= P_imp[t] - cap[t] for t in T), name="P_exc_def") 
+
         if self.own_flows:
-            m.addConstrs((P_exc[t] >= P_imp[t] - cap[t] for t in T), name="P_exc_def")
             grid = gp.LinExpr()
         else:
             grid = gp.quicksum((d0.energy_price[t] + discount * d0.import_tariff) * P_imp[t]
                             - (d0.energy_price[t] - discount * d0.export_tariff) * P_exp[t] for t in T)
-        
         penalty = alpha * gp.quicksum(P_exc[t] for t in T)
         self.manager_expr = dict(
             grid=grid,
