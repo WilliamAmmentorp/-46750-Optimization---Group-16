@@ -77,6 +77,13 @@ def run_Q1_settlement(com, out: Path) -> None:
     print(members.round(2).to_string(), "\n"); print(by_type.round(2).to_string(index=False), "\n")
     print("\n".join(f"{k:<32}: {v}" for k, v in summary.items()))
 
+def run_Q1_validation(com, out: Path) -> None:
+    R  = Model(com, "R").build().solve()
+    CR = Model.from_variant(com, "C_R").build().solve()
+    print(f"R {R.objective:.6f} | C_R {CR.objective:.6f} | diff {abs(R.objective - CR.objective):.2e}")
+    for k in ("peak_import_kW", "exceedance_kWh", "hours_above_cap", "energy_shifted_kWh"):
+        print(f"{k:<20} R {R.meta['metrics'][k]:.4f}  C_R {CR.meta['metrics'][k]:.4f}")
+
 # QUESTION 2:
 
 def run_Q2_sensitivity(com, out: Path,) -> None:
@@ -161,6 +168,7 @@ def main() -> None:
              "Q1_C": "C",
              "Q1_settle": run_Q1_settlement,
              "Q1_sens": run_Q1_sensitivity,
+             "Q1_validate": run_Q1_validation,
             #  Question 2: DP models
              "Q2_DP": "DP",
              "Q2_DP_dis": "DP_dis",
@@ -211,6 +219,8 @@ def main() -> None:
             run_Q1_sensitivity(com, out)
         elif args.model == "Q1_settle":
             run_Q1_settlement(com, out)
+        elif args.model == "Q1_validate":
+            run_Q1_validation(com, out)
         elif args.model == "Q2_sens":
             run_Q2_sensitivity(com, out)
         elif args.model == "Q3_sens":
