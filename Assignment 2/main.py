@@ -141,16 +141,16 @@ def run_Q2_sensitivity(com, out: Path,) -> None:
     plot.plot_dp_sweep(table, experiments, out, "Q2_sensitivity")
     print(table.round(2).to_string(index=False))
 
-def run_Q2_feeder_sensitivity(com, out: Path,) -> None:
-    """Sweep different DP models; solve DP, DP_dis, DP_bb, and DP_disbb."""
-    # Experiment: price_bound for Model. Penality for the new arrangement.
+def run_Q2_feeder_sensitivity(com, out: Path) -> None:
+    """Sweep feeder capacity for uniform dynamic pricing models."""
     experiments = feeder_experiments_Q2(com)
-    models = ("DP", "DP_bb", "DP_bb_softIR", "DP_disbb_softIR")
-    table = sensitivity_rows_Q2(com, experiments, models=models)
+    table = sensitivity_rows_Q2(com, experiments, models=("DP", "DP_bb", "DP_bb_softIR"), out=out)
     table.to_csv(out / "Q2_feeder_sensitivity_results.csv", index=False)
-    plot_models = ("C", "DP", "DP_bb")
-    plot.plot_dp_sweep(table[table["model"].isin(plot_models)],experiments, out, "Q2_feeder_sensitivity" )
-    print(table.round(2).to_string(index=False))
+    plot.plot_dp_sweep(table, experiments, out, "Q2_feeder_sensitivity")
+    scales = table.loc[(table["model"] == "DP_bb") & (table["status"].isin(("OPTIMAL", "TIME_LIMIT"))), "parameter_value"].tolist()
+    if scales:
+        plot.plot_feeder_capacity_profiles(out, model="DP_bb", scales=scales)
+    print(table.round(4).to_string(index=False))
 
 def _build_and_run_model(com, out: Path, model_type: str, run_name: str) -> Results:
     if model_type == "DP_dis":
@@ -166,13 +166,13 @@ def _build_and_run_model(com, out: Path, model_type: str, run_name: str) -> Resu
         print("Running DP with budget balance and relaxed IR")
         model = Model(
             com, "DP", bb="eq",
-            ir_mode="soft", run_name=run_name
+            ir_mode="soft", compl="bigM", run_name=run_name
         )
     elif model_type == "DP_disbb_softIR":
         print("Running discriminatory DP with budget balance and relaxed IR")
         model = Model(
             com, "DP", price_per_member=True,
-            bb="eq", ir_mode="soft", run_name=run_name
+            bb="eq", ir_mode="soft", compl="bigM", run_name=run_name
         )
     else:
         model = Model(com, model_type, run_name=run_name)

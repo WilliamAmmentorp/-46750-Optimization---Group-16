@@ -4,9 +4,8 @@ Every function returns the ``Figure`` and optionally saves it, so the same code 
 script (``python main.py``) and in a notebook (``plot_schedule(results, data);``).
 """
 from __future__ import annotations
-
+import math
 from pathlib import Path
-
 import matplotlib.pyplot as plt
 import pandas as pd
 
@@ -265,15 +264,15 @@ def plot_sensitivity_results(
     figure.savefig(out / f"{filename_prefix}.png", dpi=150)
     plt.close(figure)
 
-_COLORS_Q2 = {"C": "k", "DP": "C0", "DP_dis": "C1", "DP_bb": "C2", "DP_disbb": "C3"}
-_MARKERS_Q2 = {"C": "s", "DP": "o", "DP_dis": "x", "DP_bb": "^", "DP_disbb": "v"}   # different markers: identical lines stay visible
+_COLORS_Q2 = {"C": "k", "DP": "C0", "DP_dis": "C1", "DP_bb": "C2", "DP_disbb": "C3", "DP_bb_softIR": "C4", "DP_disbb_softIR": "C5"}
+_MARKERS_Q2 = {"C": "s", "DP": "o", "DP_dis": "x", "DP_bb": "^", "DP_disbb": "v", "DP_bb_softIR": "D", "DP_disbb_softIR": "P"}  # different markers: identical lines stay visible
 
 def plot_dp_sweep(table, experiments: dict, out: Path, prefix: str) -> None:
     """Compare total cost, efficiency loss, and manager budget across Q2 sweeps."""
     n = len(experiments)
     fig, axes = plt.subplots(3, n, figsize=(5.5 * n, 10), squeeze=False, constrained_layout=True)
     for col, (name, (label, base, _)) in enumerate(experiments.items()):
-        t = table[(table["experiment"] == name)& (table["status"].isin(("OK", "OPTIMAL")))]
+        t = table[(table["experiment"] == name) & (table["status"].isin(("OK", "OPTIMAL", "TIME_LIMIT")))]
         for model, g in t.groupby("model"):
             g = g.sort_values("parameter_value")
             kw = dict(color=_COLORS_Q2[model], marker=_MARKERS_Q2[model], label=model)
@@ -283,25 +282,25 @@ def plot_dp_sweep(table, experiments: dict, out: Path, prefix: str) -> None:
                 axes[0, col].plot(g["parameter_value"], g["total_cost_DKK"], **kw)
                 axes[1, col].plot(g["parameter_value"], g["loss_vs_C_DKK"], **kw)
                 axes[2, col].plot(g["parameter_value"], g["budget_DKK"], **kw)
+
+            # Mark solutions obtained at the time limit.
+            limited = g[g["status"] == "TIME_LIMIT"]
+            metrics = ("total_cost_DKK", "loss_vs_C_DKK", "budget_DKK")
+            for r, metric in enumerate(metrics):
+                if model == "C" and r > 0:
+                    continue
+                axes[r, col].plot(limited["parameter_value"], limited[metric], marker=_MARKERS_Q2[model], markerfacecolor="white", markeredgecolor=_COLORS_Q2[model], markersize=8, linestyle="none")
+
         axes[1, col].axhline(0, color="k", lw=0.8)
-        axes[2, col].axhline(0, color="k", lw=0.8)
         for r in range(3):
             axes[r, col].axvline(base, color="red", ls="--", lw=1)
-        axes[0, col].set(
-            title=f"Total community cost: {label}",
-            ylabel="total cost [DKK]",
-        )
-        axes[1, col].set(
-            title=f"Efficiency loss relative to C: {label}",
-            ylabel="DP cost - C cost [DKK]",
-        )
-        axes[2, col].set(
-            xlabel=label,
-            ylabel="payments - manager cost [DKK]",
-            title="Budget imbalance (0 = balanced)",
-        )
+        axes[0, col].set(title=f"Total community cost: {label}", ylabel="total cost [DKK]")
+        axes[1, col].set(title=f"Efficiency loss relative to C: {label}", ylabel="DP cost - C cost [DKK]")
+        axes[2, col].set(xlabel=label, ylabel="payments - manager cost [DKK]", title="Budget imbalance (0 = balanced)")
         axes[0, col].legend(fontsize=8)
+
     fig.savefig(out / f"{prefix}.png", dpi=150)
+    fig.savefig(out / f"{prefix}.pdf")
     plt.close(fig)
 
 def member_results(results: Results, d: InputData, price=None) -> Results:
@@ -394,3 +393,93 @@ def plot_settlement(members: pd.DataFrame, hourly: pd.DataFrame, summary: dict, 
         a3.text(i, v, f"{v:.1f}", ha="center", va="bottom", fontsize=9)
     a3.set(ylabel="DKK", title="Manager's budget")
     return _finish(fig, save_to)
+
+def plot_feeder_capacity_profiles(out: Path, model="DP_bb", scales=None, log_scale=False) -> None:
+    """Compare peak community import against feeder capacity across capacity scales."""
+    out = Path(out)
+
+    if scales is None:
+        scales = sorted(float(p.name.removeprefix("cap_scale_")) for p in out.glob("cap_scale_*") if p.is_dir())
+
+    rows = []
+    for k in sorted(scales):
+        folder = out / f"cap_scale_{k:g}"
+        hr = pd.read_csv(folder / f"Q2_DP_{model}_hourly.csv")
+        status = (folder / f"Q2_DP_{model}_summary.txt").read_text().splitlines()[0].split(":")[1].strip()
+        rows.append(dict(scale=k, peak=hr["import"].max(), cap=hr["cap"].max(), status=status))
+
+    t = pd.DataFrame(rows)
+    fig, ax = plt.subplots(figsize=(11, 5))
+
+    # Feeder capacity and peak community import.
+    ax.plot(t["scale"], t["cap"], color="C3", marker="s", ls="--", lw=1.5)
+    ax.plot(t["scale"], t["peak"], color="C0", marker="o", lw=2)
+
+    # Mark solutions obtained at the time limit.
+    limited = t[t["status"] == "TIME_LIMIT"]
+    ax.plot(limited["scale"], limited["peak"], marker="o", markerfacecolor="white", markeredgecolor="C0", markersize=8, linestyle="none")
+
+    if not limited.empty:
+        ax.text(0.01, 0.97, "Open marker: time-limited solution", transform=ax.transAxes, va="top", fontsize=9, color="grey")
+
+    # Label both curves directly.
+    ax.annotate("Feeder cap", (t["scale"].iloc[-1], t["cap"].iloc[-1]), xytext=(5, 0), textcoords="offset points", color="C3", va="center")
+    ax.annotate("Peak import", (t["scale"].iloc[-1], t["peak"].iloc[-1]), xytext=(5, 0), textcoords="offset points", color="C0", va="center")
+
+    # Identify the first tested scale with unused feeder capacity.
+    unused = t[t["peak"] < t["cap"] - 1e-5]
+    title = "Peak community import against feeder capacity"
+
+    if not unused.empty:
+        k = unused["scale"].iloc[0]
+        peak = unused["peak"].iloc[0]
+        ax.annotate(f"First tested scale below cap\n(k = {k:g})", xy=(k, peak), xytext=(0.45, 0.8), textcoords="axes fraction", arrowprops=dict(arrowstyle="->", color="grey"), fontsize=10)
+
+        remaining = t[t["scale"] >= k]
+        if len(remaining) > 1 and (remaining["peak"] - peak).abs().max() < 1e-5:
+            title = f"Peak import stabilizes at {peak:.2f} kW from k = {k:g}"
+
+    if log_scale:
+        ax.set_xscale("log")
+        ax.set_xticks(t["scale"])
+        ax.set_xticklabels([f"{k:g}" for k in t["scale"]])
+        ax.set_xlabel("Feeder capacity scale, k (log scale)")
+    else:
+        ax.set_xlabel("Feeder capacity scale, k")
+
+    ax.set(ylabel="Power [kW]", ylim=(0, 1.1 * max(t["cap"].max(), t["peak"].max())))
+    ax.set_title(title, fontsize=12, fontweight="bold")
+    ax.margins(x=0.1)
+    ax.grid(axis="y", alpha=0.2)
+    ax.spines[["top", "right"]].set_visible(False)
+
+    return _finish(fig, out / f"Q2_feeder_capacity_profiles_{model}.png")
+
+def plot_feeder_capacity_profiles_by_model(out: Path) -> plt.Figure:
+    """Compare peak community import across feeder capacity scales for all Q2 models."""
+    out = Path(out)
+    table = pd.read_csv(out / "Q2_feeder_sensitivity_results.csv")
+    t = table[(table["experiment"] == "cap_scale") & (table["status"].isin(("OPTIMAL", "TIME_LIMIT")))]
+    scales = sorted(t["parameter_value"].unique())
+
+    fig, ax = plt.subplots(figsize=(11, 5))
+
+    labels = {"C": r"$\mathcal{C}$", "DP": r"$\mathcal{DP}$", "DP_bb": r"$\mathcal{DP}^{BB}$", "DP_bb_softIR": r"$\mathcal{DP}^{BB,softIR}$"}
+
+    # Feeder capacity.
+    ax.plot(scales, [9.39 * k for k in scales], color="red", ls="--", lw=2, label="Feeder capacity")
+
+    # Peak community import for each model.
+    for model, g in t.groupby("model"):
+        g = g.sort_values("parameter_value")
+        ax.plot(g["parameter_value"], g["peak_import_kW"], color=_COLORS_Q2[model], marker=_MARKERS_Q2[model], lw=2, label=labels[model])
+
+    ax.set(xlabel="Feeder capacity scale, k", ylabel="Power [kW]", ylim=(0, None))
+    ax.set_title("Peak community import against feeder capacity", fontsize=18)
+    ax.xaxis.label.set_size(16)
+    ax.yaxis.label.set_size(16)
+    ax.tick_params(axis="both", labelsize=14)
+    ax.grid(axis="y", alpha=0.2)
+    ax.legend(fontsize=14)
+
+    return _finish(fig, out / "Q2_feeder_capacity_profiles_by_model.png")

@@ -3,6 +3,7 @@ from __future__ import annotations
 import pandas as pd
 from .model import Model, Results
 from .variations import with_discount, with_penalty, with_cap_scale
+from pathlib import Path
 
 def _row(experiment: str, value: float, model: str, com, res: Results) -> dict:
     """One table row. Reference for 'gain' columns is added afterwards (cost in R, cost in I)."""
@@ -76,7 +77,7 @@ MODEL_VARIANTS = {
 }
 
 def feeder_experiments_Q2(com) -> dict:
-    scales = [0.6, 0.8, 1.0, 1.2, 1.5, 2.0, 3.2, 4.0]
+    scales = [0.6, 0.8, 1.0, 1.2, 1.5, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0]
 
     return {
         "cap_scale": ("Feeder capacity scale", 1.0, {s: with_cap_scale(com, s) for s in scales})
@@ -95,7 +96,7 @@ def contract_experiments_Q2(com) -> dict:
                       {s: with_cap_scale(com, s) for s in [0.6, 0.8, 1.0, 1.2, 1.5]}),
     }
 
-def sensitivity_rows_Q2(com, experiments: dict, models=("DP", "DP_dis", "DP_bb", "DP_disbb"), verbose=False) -> pd.DataFrame:
+def sensitivity_rows_Q2(com, experiments: dict, models=("DP", "DP_dis", "DP_bb", "DP_disbb"), verbose=False, out=None) -> pd.DataFrame:
     rows = []
     # Model R does not depend on the contract terms.
     res_R = Model(com, "R").build().solve()
@@ -103,38 +104,66 @@ def sensitivity_rows_Q2(com, experiments: dict, models=("DP", "DP_dis", "DP_bb",
         for value, variant in cases.items():
             # Recalculate individual contracts for each variation.
             res_I = Model(variant, "I").build().solve()
-            # Combined cost of each member's best outside option.
-            outside_sum = sum(
-                min(
+            # Best outside option for each member.
+            outside_best = pd.Series({
+                cid: min(
                     float(res_R.meta["members"].loc[cid, "total"]),
                     float(res_I.meta["members"].loc[cid, "total"])
                 )
                 for cid in variant.member_ids
-            )
+            })
+
+            # Combined cost of all best outside options.
+            outside_sum = float(outside_best.sum())
             resC = Model(variant, "C").build().solve()                       # reference: central dispatch (cheap LP)
             rows.append({**_row(name, value, "C", variant, resC), "status": resC.status, "outside_sum_DKK": outside_sum})
             for model in models:
                 kw = dict(MODEL_VARIANTS[model])
+                kw["compl"] = "bigM"
                 if name == "price_bound":
                     kw["price_bound"] = value
                 print(f"[{name} = {value}] solving {model} ...")
                 try:
-                    res = Model(variant, "DP", verbose=verbose, **kw).build().solve()
+                    solver = Model(
+                        variant, "DP", verbose=verbose, **kw
+                    ).build()
+
+                    solver.m.Params.TimeLimit = 120
+                    solver.m.Params.MIPFocus = 1
+
+                    res = solver.solve()
+                    if out is not None:
+                        res.save(Path(out) / f"{name}_{value:g}",tag=model)
                     row = _row(name, value, model, variant, res)
                     row["status"] = res.status
                     row["budget_DKK"] = res.meta["metrics"]["manager_budget_DKK"]
                     row["outside_sum_DKK"] = outside_sum
                     row["solver_mip_gap"] = res.meta["metrics"]["solver_mip_gap"]
 
-                    # Additional results for relaxed-IR models.
-                    if "IR_shortfall_DKK" in res.meta["metrics"]:
-                        row["IR_shortfall_DKK"] = res.meta["metrics"]["IR_shortfall_DKK"]
-                        row["IR_blocking_count"] = res.meta["metrics"]["IR_blocking_count"]
+                    # Evaluate IR for all dynamic-pricing models.
+                    members = res.meta["members"]
 
-                        members = res.meta["members"]
-                        row["blocking_members"] = ", ".join(
-                            members.index[members["IR_slack_DKK"] > 1e-5]
-                        )
+                    ir_benefit = outside_best - members["settled_total"]
+                    ir_shortfall = (-ir_benefit).clip(lower=0.0)
+
+                    blocking = ir_shortfall > 1e-5
+
+                    row["IR_shortfall_DKK"] = float(ir_shortfall.sum())
+                    row["IR_blocking_count"] = int(blocking.sum())
+                    row["IR_satisfied_count"] = int((~blocking).sum())
+
+                    row["blocking_members"] = ", ".join(
+                        ir_shortfall.index[blocking]
+                    )
+
+                    row["IR_all_satisfied"] = bool(not blocking.any())
+
+                    # Store solver runtime.
+                    row["solver_runtime_s"] = res.meta["metrics"]["solver_runtime_s"]
+
+                    # Save the optimization slack separately for relaxed IR.
+                    if "IR_shortfall_DKK" in res.meta["metrics"]:
+                        row["IR_slack_sum_DKK"] = res.meta["metrics"]["IR_shortfall_DKK"]
                 except RuntimeError as e:                                    # Solver failure or uncertified solution
                     print("   optimization failed:", e)
                     row = dict(experiment=name, parameter_value=value, model=model,status="FAILED",outside_sum_DKK=outside_sum,error=str(e))
@@ -150,5 +179,16 @@ def sensitivity_rows_Q2(com, experiments: dict, models=("DP", "DP_dis", "DP_bb",
         t["aggregate_IR_room_DKK"] = (
             t["outside_sum_DKK"]
             - cost["DP_bb"].reindex(idx).to_numpy()
+        )
+        # Maximum aggregate room based on centralized optimum.
+        t["aggregate_IR_room_C_DKK"] = (
+            t["outside_sum_DKK"]
+            - cost["C"].reindex(idx).to_numpy()
+        )
+
+        # Aggregate room at the obtained solution.
+        t["aggregate_IR_room_own_DKK"] = (
+            t["outside_sum_DKK"]
+            - t["total_cost_DKK"]
         )
     return t
