@@ -68,12 +68,15 @@ Without `--model`, `python main.py` just loads the community and prints a summar
 | DP_dis: one posted price per member | `python main.py --model Q2_DP_dis` | Same as above |
 | DP_bb: single posted price with budget balance | `python main.py --model Q2_DP_bb` | Same as above (the budget-balance constraint is printed) |
 | DP_disbb: price per member and budget balance | `python main.py --model Q2_DP_disbb` | Same as above |
-| Sensitivity of all four DP variants (penalty, price bound X, cap scale) | `python main.py --model Q2_sens` | `Q2_sensitivity_results.csv` (incl. manager budget and loss vs C) and sweep plots `Q2_sensitivity_*.pdf` |
+| Sensitivity of all DP variants (DP, DP_dis, DP_bb, DP_disbb, DP_bb_softIR, DP_disbb_softIR) | `python main.py --model Q2_sens` | `Q2_sensitivity_results.csv` (incl. manager budget and loss vs C) and sweep plots `Q2_sensitivity_*.pdf` |
 | Member and cost comparison plots (uses previously saved results; does not solve models) | `python main.py --model Q2_member_comparison` | Three PNGs in `results/Q2_member_comparison/`: `Q2_DP_vs_DP_bb_member_gains.png`, `Q2_DP_dis_vs_DP_disbb_member_gains.png`, and `Q2_community_cost_comparison.png` |
 
 Before running the comparison-plot command, first generate results for
-`Q1_R`, `Q1_I`, `Q1_C`, `Q2_DP`, `Q2_DP_dis`, `Q2_DP_bb`, and
-`Q2_DP_disbb`.
+`Q1_R`, `Q1_I`, `Q1_C`,
+`Q2_DP`, `Q2_DP_dis`,
+`Q2_DP_bb`, `Q2_DP_disbb`,
+`Q2_DP_bb_softIR`, and
+`Q2_DP_disbb_softIR`.
 
 ### Question 3 – Stochastic dual-price (SDP) models
 
