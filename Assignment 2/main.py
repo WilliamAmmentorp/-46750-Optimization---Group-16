@@ -29,29 +29,29 @@ RESULTS_DIR = Path(__file__).resolve().parent / "results"
 
 def _plot_and_save_schedule(results, com, out: Path, model_type: str) -> None:
     # inputs of one member with PV (prices, tariffs, PV, reference load)
-    plot.plot_inputs(com.member("C1_PV"), out / "inputs.png")
+    plot.plot_inputs(com.member("C1_PV"), out / "inputs.pdf")
 
     # community level: what the DSO sees, and who shifts
-    plot.plot_import_vs_cap(results, out / "aggregate_import_vs_cap.png")
+    plot.plot_import_vs_cap(results, out / "aggregate_import_vs_cap.pdf")
     if model_type.startswith("DP"):
-        plot.plot_schedule(results, com.members[0], out / "aggregate_schedule.png",
+        plot.plot_schedule(results, com.members[0], out / "aggregate_schedule.pdf",
                    price_col="posted_price", price_label="DP: posted price x")
 
         # representative members: schedule and duals, as in Assignment 1
         for cid in ("C1", "C1_PVB", "C4", "C4_PVB"):
             d = com.member(cid)
             r = plot.member_results(results, d, price=results.meta["prices"][cid].to_numpy())
-            plot.plot_schedule(r, d, out / f"schedule_{cid}.png", price_col="posted_price", price_label="DP: posted price x")
-            plot.plot_duals(r, d, out / f"duals_{cid}.png")
+            plot.plot_schedule(r, d, out / f"schedule_{cid}.pdf", price_col="posted_price", price_label="DP: posted price x")
+            plot.plot_duals(r, d, out / f"duals_{cid}.pdf")
     else:
-        plot.plot_schedule(results, com.members[0], out / "aggregate_schedule.png")
+        plot.plot_schedule(results, com.members[0], out / "aggregate_schedule.pdf")
 
         # representative members: schedule and duals, as in Assignment 1
         for cid in ("C1", "C1_PVB", "C4", "C4_PVB"):
             d = com.member(cid)
             r = plot.member_results(results, d)
-            plot.plot_schedule(r, d, out / f"schedule_{cid}.png")
-            plot.plot_duals(r, d, out / f"duals_{cid}.png")
+            plot.plot_schedule(r, d, out / f"schedule_{cid}.pdf")
+            plot.plot_duals(r, d, out / f"duals_{cid}.pdf")
 
     plt.close("all")
 
@@ -150,7 +150,7 @@ def _build_and_run_model(com, out: Path, variant: str, args) -> Results:
     results.save(out, tag=tag)
     
     # Plot the results
-    if model.contract in ("R", "I", "C"):
+    if model.contract in ("R", "I", "C", "DP"):
         _plot_and_save_schedule(results, com, out, variant)
     elif model.contract == "SDP":
         plot.plot_import_vs_cap(results, out / f"aggregate_import_vs_cap_{tag}.png"); plt.close("all")
